@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FrameLink" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#090D16" />
+  <title>FrameLink · 网页观看端</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- Interactive Water-Ripple Canvas (Connect view ONLY; stopped & hidden during live video) -->
+  <canvas id="waterRippleCanvas" class="water-bg-canvas" aria-hidden="true"></canvas>
+
+  <!-- ========== CONNECT VIEW ========== -->
+  <main id="connectView" class="connect-view">
+    <div class="connect-shell">
+      <header class="brand-header">
+        <div class="brand-left">
+          <img src="./icon.svg" alt="FrameLink" class="brand-logo" />
+          <div>
+            <h1 class="brand-title">FrameLink</h1>
+            <p class="brand-sub">1080p60 纯 P2P 低延迟观看端</p>
+          </div>
+        </div>
+        <button id="openLogFromHomeBtn" class="glass-pill-btn" type="button">
+          <span class="pill-dot" id="logStatusDot"></span>
+          <span>日志</span>
+        </button>
+      </header>
+
+      <!-- Room Join Glass Card -->
+      <section class="glass-card join-card">
+        <div class="card-head">
+          <h2>输入 6 位房间号直连</h2>
+          <span class="badge-tag">H.264 · 无中转</span>
+        </div>
+        <p class="card-desc">
+          请在安卓发送端先选「网页接收端」并开启公网房间共享，再输入 6 位房间号或通过分享链接直连。
+        </p>
+
+        <form id="joinForm" class="join-form" autocomplete="off" novalidate>
+          <div class="room-input-wrap">
+            <input
+              id="roomInput"
+              type="text"
+              inputmode="numeric"
+              maxlength="7"
+              placeholder="例如 482 917"
+              aria-label="6 位数字房间号"
+              required
+            />
+            <button id="copyRoomLinkBtn" class="icon-inline-btn" type="button" title="复制本房间链接" hidden>
+              复制链接
+            </button>
+          </div>
+
+          <button id="joinBtn" class="primary-btn" type="submit" disabled>
+            加入房间并直连
+          </button>
+        </form>
+
+        <div id="directLinkHint" class="direct-link-hint" hidden>
+          已从分享链接自动填入房间号，轻点上方按钮即可开启画面与声音。
+        </div>
+      </section>
+
+      <!-- Error / Diagnosis Banner -->
+      <section id="errorCard" class="glass-card error-card" hidden>
+        <div class="error-head">
+          <strong id="errorTitle">连接失败</strong>
+          <button id="retryFromErrorBtn" class="mini-accent-btn" type="button">立即重试</button>
+        </div>
+        <p id="errorDetail" class="error-detail"></p>
+      </section>
+
+      <!-- Add to Home Screen Guide (auto-hidden when already standalone PWA) -->
+      <section id="a2hsCard" class="glass-card guide-card" hidden>
+        <div class="guide-head">
+          <strong>添加到主屏幕 · 享受无地址栏真全屏</strong>
+          <button id="dismissA2hsBtn" class="ghost-close-btn" type="button" aria-label="关闭提示">✕</button>
+        </div>
+        <p id="a2hsText" class="guide-text">
+          在 Safari 轻点底部「分享」按钮，选择「添加到主屏幕」，之后从桌面图标打开即可沉浸全屏观看。
+        </p>
+      </section>
+
+      <footer class="connect-footer">
+        <span>EMQX 公网加密信令 · IPv6 / 多组 STUN 纯 P2P 直连</span>
+      </footer>
+    </div>
+  </main>
+
+  <!-- ========== FULLSCREEN WATCH STAGE ========== -->
+  <section id="stageView" class="stage-view" hidden>
+    <!-- Live Video (MUST be muted playsinline for iOS Safari; Audio plays via Web AudioContext) -->
+    <div id="videoViewport" class="video-viewport">
+      <video id="remoteVideo" class="remote-video fit" muted playsinline webkit-playsinline autoplay></video>
+    </div>
+
+    <!-- Connecting / Reconnecting Overlay -->
+    <div id="loadingOverlay" class="loading-overlay">
+      <div class="glass-card loading-card">
+        <div class="spinner"></div>
+        <p id="stageStatusText" class="loading-title">正在连接公网信令...</p>
+        <p id="stageSubText" class="loading-sub"></p>
+        <div class="loading-actions">
+          <button id="manualRetryBtn" class="mini-accent-btn" type="button" hidden>立即重连</button>
+          <button id="cancelConnectBtn" class="glass-pill-btn" type="button">取消返回</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Audio Unlock Prompt (shown only if browser suspended AudioContext) -->
+    <button id="audioUnlockBanner" class="audio-unlock-pill" type="button" hidden>
+      轻点此处恢复声音播放
+    </button>
+
+    <!-- Floating Translucent HUD Capsule (no backdrop-filter on video, ultra-lightweight!) -->
+    <div id="floatingHud" class="floating-hud" hidden>
+      <span class="hud-dot" id="hudDot"></span>
+      <span id="hudSummary">-- · --fps · --M · --ms</span>
+    </div>
+
+    <!-- Tap backdrop when drawer is open -->
+    <div id="drawerBackdrop" class="drawer-backdrop" hidden></div>
+
+    <!-- Auto-Hiding Control Drawer -->
+    <aside id="controlDrawer" class="control-drawer" aria-label="观看控制栏" hidden>
+      <div class="drawer-header">
+        <div>
+          <h3 class="drawer-title">观看控制栏</h3>
+          <p id="drawerMeta" class="drawer-meta">房间 -- · 3 秒无操作自动隐藏</p>
+        </div>
+        <button id="closeDrawerBtn" class="ghost-close-btn" type="button" aria-label="收起控制栏">✕</button>
+      </div>
+
+      <div class="drawer-body">
+        <!-- Live Telemetry Card -->
+        <div class="drawer-section stats-box">
+          <div class="section-row">
+            <span class="section-label accent">实时传输状态</span>
+            <span id="statCodec" class="mono-val">H.264</span>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-row"><span>连接路径</span><span id="statPath" class="mono-val">连接中</span></div>
+            <div class="stat-row"><span>分辨率</span><span id="statRes" class="mono-val">-</span></div>
+            <div class="stat-row"><span>实时帧率</span><span id="statFps" class="mono-val">-</span></div>
+            <div class="stat-row"><span>当前码率</span><span id="statBitrate" class="mono-val">-</span></div>
+            <div class="stat-row"><span>往返延迟</span><span id="statRtt" class="mono-val">-</span></div>
+            <div class="stat-row"><span>丢包率</span><span id="statLoss" class="mono-val">0.0%</span></div>
+            <div class="stat-row"><span>防锁屏</span><span id="statWakeLock" class="mono-val">待开启</span></div>
+          </div>
+          <p id="statWarning" class="stat-warning" hidden></p>
+        </div>
+
+        <!-- Dual Volume Sliders (0-150%, persisted in localStorage) -->
+        <div class="drawer-section">
+          <div class="section-row">
+            <span class="section-label">声音调节（0–150%）</span>
+            <button id="resetVolBtn" class="link-btn" type="button">重置</button>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <button id="muteGameBtn" class="mute-label-btn" type="button">
+                <span id="gameVolIcon">🔊</span>
+                <span>应用 / 游戏</span>
+                <span id="gameHint" class="amber-hint" hidden>未开内录</span>
+              </button>
+              <span id="gameVolText" class="mono-val">100%</span>
+            </div>
+            <input id="gameVolSlider" class="vol-slider cyan" type="range" min="0" max="150" step="5" value="100" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <button id="muteMicBtn" class="mute-label-btn" type="button">
+                <span id="micVolIcon">🎙️</span>
+                <span>麦克风</span>
+                <span id="micHint" class="amber-hint" hidden>发送端未开麦</span>
+              </button>
+              <span id="micVolText" class="mono-val">100%</span>
+            </div>
+            <input id="micVolSlider" class="vol-slider green" type="range" min="0" max="150" step="5" value="100" />
+          </div>
+        </div>
+
+        <!-- Display & Utility Controls -->
+        <div class="drawer-section">
+          <span class="section-label">画面与浮窗</span>
+          <div class="chip-row">
+            <button id="scaleFitBtn" class="chip-btn active" type="button">完整显示</button>
+            <button id="scaleFillBtn" class="chip-btn" type="button">撑满裁切</button>
+          </div>
+          <div class="chip-row">
+            <button id="toggleHudBtn" class="chip-btn active" type="button">状态浮窗：开</button>
+            <button id="fullscreenBtn" class="chip-btn" type="button">网页全屏</button>
+          </div>
+          <div class="chip-row">
+            <button id="resetZoomBtn" class="chip-btn" type="button">缩放 1.0x</button>
+            <button id="openLogFromDrawerBtn" class="chip-btn" type="button">诊断日志</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="drawer-footer">
+        <button id="disconnectBtn" class="danger-btn" type="button">断开并退出观看</button>
+      </div>
+    </aside>
+  </section>
+
+  <!-- ========== WEB LOG MODAL ========== -->
+  <div id="logModal" class="log-modal" hidden>
+    <div class="log-panel glass-card">
+      <div class="log-header">
+        <div>
+          <h3>网页诊断日志</h3>
+          <p class="log-sub">默认关闭零开销；开启后最多保留 300 条（IP 自动脱敏）</p>
+        </div>
+        <button id="closeLogBtn" class="ghost-close-btn" type="button" aria-label="关闭日志">✕</button>
+      </div>
+
+      <div class="log-toolbar">
+        <label class="switch-row">
+          <input id="logToggleCheckbox" type="checkbox" />
+          <span>开启日志记录</span>
+        </label>
+        <div class="log-toolbar-actions">
+          <span id="logCountText" class="mono-val">0/300</span>
+          <button id="copyLogBtn" class="mini-glass-btn" type="button">复制</button>
+          <button id="exportLogBtn" class="mini-accent-btn" type="button">导出</button>
+          <button id="clearLogBtn" class="mini-danger-btn" type="button">清空</button>
+        </div>
+      </div>
+
+      <div id="logFilterRow" class="log-filters">
+        <button class="filter-chip active" data-filter="ALL" type="button">全部</button>
+        <button class="filter-chip" data-filter="SIG" type="button">信令</button>
+        <button class="filter-chip" data-filter="ICE" type="button">ICE</button>
+        <button class="filter-chip" data-filter="CONN" type="button">连接</button>
+        <button class="filter-chip" data-filter="STATS" type="button">统计</button>
+        <button class="filter-chip" data-filter="ERR" type="button">告警</button>
+      </div>
+
+      <div id="logList" class="log-list" role="log" aria-live="polite">
+        <div class="log-empty">日志记录当前为关闭状态，打开上方开关即可开始采集</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="./vendor/mqtt.min.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
