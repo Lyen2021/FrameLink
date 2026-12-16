@@ -216,7 +216,7 @@ fun SenderScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("网页观看端网址") },
-                        placeholder = { Text("https://lyen2021.github.io/FrameLink") }
+                        placeholder = { Text(WebShareLinkHelper.DEFAULT_BASE_URL) }
                     )
                 }
             },
@@ -225,7 +225,7 @@ fun SenderScreen(
                     onClick = {
                         val saved = WebShareLinkHelper.saveBaseUrl(context, webUrlDraft)
                         if (saved == null) {
-                            Toast.makeText(context, "请输入有效网址（例如 https://xxx.github.io/framelink）", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "请输入有效网址（例如 ${WebShareLinkHelper.DEFAULT_BASE_URL}）", Toast.LENGTH_SHORT).show()
                         } else {
                             webBaseUrl = saved
                             showWebUrlDialog = false

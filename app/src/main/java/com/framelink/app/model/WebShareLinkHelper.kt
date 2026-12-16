@@ -9,6 +9,8 @@ import com.framelink.app.signaling.RoomTopicBuilder
  */
 object WebShareLinkHelper {
 
+    const val DEFAULT_BASE_URL = "https://lyen2021.github.io/FrameLink"
+
     private const val PREFS_NAME = "framelink_web_share_prefs"
     private const val KEY_BASE_URL = "web_viewer_base_url"
 
@@ -34,7 +36,8 @@ object WebShareLinkHelper {
 
     fun loadBaseUrl(context: Context): String {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sp.getString(KEY_BASE_URL, "")?.trim().orEmpty()
+        val saved = sp.getString(KEY_BASE_URL, "")?.trim().orEmpty()
+        return saved.ifBlank { DEFAULT_BASE_URL }
     }
 
     fun saveBaseUrl(context: Context, rawUrl: String): String? {

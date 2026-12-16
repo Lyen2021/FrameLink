@@ -79,6 +79,14 @@ class Stage2SignalingAndIceTest {
         assertFalse(androidConfig.forceStartBitrate8000Kbps)
 
         assertEquals(
+            "https://lyen2021.github.io/FrameLink",
+            WebShareLinkHelper.DEFAULT_BASE_URL
+        )
+        assertEquals(
+            "https://lyen2021.github.io/FrameLink/?room=482917",
+            WebShareLinkHelper.buildShareLink(WebShareLinkHelper.DEFAULT_BASE_URL, "482 917")
+        )
+        assertEquals(
             "https://lyen2021.github.io/FrameLink/?room=482917",
             WebShareLinkHelper.buildShareLink("lyen2021.github.io/FrameLink/", "482 917")
         )
