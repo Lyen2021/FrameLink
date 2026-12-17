@@ -9,10 +9,63 @@ import android.media.MediaRecorder
 import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.os.Process
+import com.framelink.app.logging.FrameLinkLog
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
+
+/**
+ * Pure real-time audio cadence & stale-buffer detector guarding against AudioRecord bursts
+ * (e.g., REMOTE_SUBMIX / AudioPlaybackCapture backlog accumulated between peer sessions).
+ * - Adds 0 ns delay when AudioRecord blocks naturally on the 10ms hardware clock.
+ * - Flags stale kernel buffer drain when consecutive reads complete in < 2ms.
+ * - Caps sustained delivery rate to 1.0x real-time so WebRTC NetEq jitter buffer never bloats.
+ */
+internal class AudioPacingGuard(
+    private val frameDurationNs: Long = InternalAudioCapturer.FRAME_DURATION_NS,
+    private val instantReadThresholdNs: Long = 2_000_000L,
+    private val burstDrainThresholdFrames: Int = 3,
+    private val maxLeadToleranceNs: Long = 20_000_000L
+) {
+    data class Decision(
+        val shouldDrainStale: Boolean,
+        val waitNs: Long
+    )
+
+    private var nextDeadlineNs: Long = 0L
+    private var fastReadStreak: Int = 0
+
+    fun reset() {
+        nextDeadlineNs = 0L
+        fastReadStreak = 0
+    }
+
+    fun onFrameRead(readDurationNs: Long, nowNs: Long): Decision {
+        if (readDurationNs in 0 until instantReadThresholdNs) {
+            fastReadStreak++
+        } else {
+            fastReadStreak = 0
+        }
+
+        val shouldDrain = fastReadStreak >= burstDrainThresholdFrames
+        if (shouldDrain) {
+            fastReadStreak = 0
+            nextDeadlineNs = nowNs + frameDurationNs
+            return Decision(shouldDrainStale = true, waitNs = 0L)
+        }
+
+        if (nextDeadlineNs == 0L || nowNs - nextDeadlineNs > frameDurationNs * 5) {
+            // Fresh start or resumed after pause -> anchor cleanly without adding delay
+            nextDeadlineNs = nowNs + frameDurationNs
+            return Decision(shouldDrainStale = false, waitNs = 0L)
+        }
+
+        val waitNs = (nextDeadlineNs - nowNs - maxLeadToleranceNs).coerceAtLeast(0L)
+        nextDeadlineNs += frameDurationNs
+        return Decision(shouldDrainStale = false, waitNs = waitNs)
+    }
+}
 
 /**
  * Captures Android internal app audio (48kHz stereo 16-bit PCM via AudioPlaybackCapture)
@@ -39,6 +92,9 @@ class InternalAudioCapturer(
     private val playbackLock = Any()
     private val micLock = Any()
     private val running = AtomicBoolean(false)
+    private val pendingSessionFlush = AtomicBoolean(false)
+    private val pacingGuard = AudioPacingGuard()
+    private var drainScratch: ByteArray? = null
 
     @Volatile
     private var playbackRecord: AudioRecord? = null
@@ -77,6 +133,16 @@ class InternalAudioCapturer(
         targetMicGain = 1.0f
     }
 
+    /**
+     * Requests a thread-safe non-blocking drain of stale buffered PCM on the next WebRTC
+     * audio callback so reconnecting viewers never receive a 2x-speed backlog burst.
+     */
+    fun flushForNewSession() {
+        pendingSessionFlush.set(true)
+        clearMicRing()
+        nextSilenceDeadlineNs = 0L
+    }
+
     @SuppressLint("MissingPermission")
     fun start(
         mediaProjection: MediaProjection,
@@ -85,6 +151,8 @@ class InternalAudioCapturer(
     ) {
         stop()
         running.set(true)
+        pendingSessionFlush.set(true)
+        pacingGuard.reset()
         nextSilenceDeadlineNs = 0L
 
         if (enableInternalCapture) {
@@ -118,9 +186,10 @@ class InternalAudioCapturer(
                 AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
+            // Keep OS capture buffer tight (minBuf or 40ms floor) to prevent multi-second stale backlog
             val bufferSize = maxOf(
-                if (minBuf > 0) minBuf * 2 else TEN_MS_STEREO_BYTES * 8,
-                TEN_MS_STEREO_BYTES * 8
+                if (minBuf > 0) minBuf else TEN_MS_STEREO_BYTES * 4,
+                TEN_MS_STEREO_BYTES * 4
             )
 
             val record = AudioRecord.Builder()
@@ -335,20 +404,44 @@ class InternalAudioCapturer(
         val endMicGain = targetMicGain
 
         if (pRecord != null) {
+            if (pendingSessionFlush.compareAndSet(true, false)) {
+                val drainedChunks = drainStalePlaybackBuffer(pRecord, needed, keepLatestInto = null)
+                pacingGuard.reset()
+                if (drainedChunks > 0) {
+                    FrameLinkLog.i(FrameLinkLog.TAG_AUDIO) {
+                        "新会话已清空音频积压缓存: drained=${drainedChunks * 10}ms"
+                    }
+                }
+            }
+
             buffer.clear()
+            val readStartNs = System.nanoTime()
             val readResult = try {
                 readExact(pRecord, buffer, needed)
             } catch (_: Throwable) {
                 -1
             }
+            val afterReadNs = System.nanoTime()
 
             if (readResult < needed) {
+                pacingGuard.reset()
                 fillSilenceAndPace(buffer, needed)
                 if (readResult < 0 && running.get()) {
                     onAudioWarning("部分应用禁止音频内录（DRM 或隐私保护），画面继续正常传输")
                 }
             } else {
                 nextSilenceDeadlineNs = 0L
+                val decision = pacingGuard.onFrameRead(afterReadNs - readStartNs, afterReadNs)
+                if (decision.shouldDrainStale) {
+                    val skipped = drainStalePlaybackBuffer(pRecord, needed, keepLatestInto = buffer)
+                    if (skipped > 0) {
+                        FrameLinkLog.i(FrameLinkLog.TAG_AUDIO) {
+                            "检测到音频快读积压，已快进丢弃 ${skipped * 10}ms 旧帧以贴近实时"
+                        }
+                    }
+                } else if (decision.waitNs > 0L) {
+                    LockSupport.parkNanos(decision.waitNs)
+                }
             }
 
             if (mixMic) {
@@ -395,6 +488,44 @@ class InternalAudioCapturer(
         currentGameGain = endGameGain
         currentMicGain = endMicGain
         return System.nanoTime()
+    }
+
+    private fun drainStalePlaybackBuffer(
+        record: AudioRecord,
+        chunkBytes: Int,
+        keepLatestInto: ByteBuffer?
+    ): Int {
+        if (chunkBytes <= 0) return 0
+        var scratch = drainScratch
+        if (scratch == null || scratch.size < chunkBytes) {
+            scratch = ByteArray(chunkBytes)
+            drainScratch = scratch
+        }
+        var drainedChunks = 0
+        var lastFullValid = false
+        // Cap drain iterations at 300 (~3 seconds) so callback never spins unbounded
+        while (drainedChunks < 300 && running.get()) {
+            val n = try {
+                record.read(scratch, 0, chunkBytes, AudioRecord.READ_NON_BLOCKING)
+            } catch (_: Throwable) {
+                -1
+            }
+            if (n <= 0) break
+            if (n == chunkBytes) {
+                drainedChunks++
+                lastFullValid = true
+            } else {
+                // Partial non-blocking read means OS buffer is now empty
+                break
+            }
+        }
+        if (keepLatestInto != null && lastFullValid) {
+            keepLatestInto.clear()
+            keepLatestInto.put(scratch, 0, chunkBytes)
+            keepLatestInto.position(0)
+            keepLatestInto.limit(chunkBytes)
+        }
+        return drainedChunks
     }
 
     private fun readExact(record: AudioRecord, buffer: ByteBuffer, needed: Int): Int {

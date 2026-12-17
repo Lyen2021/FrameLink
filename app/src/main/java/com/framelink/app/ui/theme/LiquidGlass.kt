@@ -45,21 +45,28 @@ object LiquidGlassCapabilities {
 }
 
 /**
- * Static-page backdrop powered by interactive [WaterRippleBackdrop]:
- * calm deep water surface that ripples and flows under finger touches/swipes and settles gently
- * on release. Auto-degrades on low-end / power-saving devices. NEVER used over live video.
+ * 静态页冷调极光丝绸背景（API 33+ AGSL 单 Pass 0.5x 离屏渲染，API 31–32 宽羽化渐变，
+ * API 29–30 静态/低频降级；仅首页可开启 enableSharedGlassSource 供磨砂卡片裁剪复用；
+ * 直播全屏画面严格零使用、零模糊）。
  */
 @Composable
 fun LiquidGlassBackdrop(
     modifier: Modifier = Modifier,
+    animateAllowed: Boolean = true,
+    enableSharedGlassSource: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
-    WaterRippleBackdrop(modifier = modifier, content = content)
+    SilkBackdrop(
+        modifier = modifier,
+        animateAllowed = animateAllowed,
+        enableSharedGlassSource = enableSharedGlassSource,
+        content = content
+    )
 }
 
 /**
  * Liquid Glass translucent card with 24-28dp rounded corners, multi-stop frosted glass fill,
- * and diagonal specular highlight rim border.
+ * and diagonal specular highlight rim border over the cool silk aurora backdrop.
  */
 @Composable
 fun LiquidGlassCard(
@@ -72,24 +79,24 @@ fun LiquidGlassCard(
     val useBlur = LiquidGlassCapabilities.supportsRuntimeBlur()
     val shape = RoundedCornerShape(cornerRadius)
 
-    val topFill = if (useBlur) Color.White.copy(alpha = 0.11f) else Color(0xFF1F2A42).copy(alpha = 0.88f)
-    val midFill = if (useBlur) Color(0xFF152036).copy(alpha = 0.68f) else Color(0xFF141D30).copy(alpha = 0.90f)
-    val bottomFill = if (useBlur) Color(0xFF0C1220).copy(alpha = 0.78f) else Color(0xFF0E1525).copy(alpha = 0.92f)
+    val topFill = if (useBlur) Color(0x1EB8F4FF) else Color(0xE0142442)
+    val midFill = if (useBlur) Color(0xA80B1730) else Color(0xE60D1930)
+    val bottomFill = if (useBlur) Color(0xC4070E1E) else Color(0xEB081020)
 
     val borderBrush = if (accentBorderColor != null) {
         Brush.linearGradient(
             colors = listOf(
-                accentBorderColor.copy(alpha = 0.68f),
-                Color.White.copy(alpha = 0.20f),
-                accentBorderColor.copy(alpha = 0.28f)
+                accentBorderColor.copy(alpha = 0.72f),
+                Color(0x38B8F4FF),
+                accentBorderColor.copy(alpha = 0.30f)
             )
         )
     } else {
         Brush.linearGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.34f),
-                Color.White.copy(alpha = 0.10f),
-                Color.White.copy(alpha = 0.18f)
+                Color(0x52B8F4FF),
+                Color.White.copy(alpha = 0.12f),
+                Color(0x2E38BDF8)
             )
         )
     }
@@ -285,7 +292,7 @@ fun LiquidGlassWarningBanner(
 }
 
 /**
- * FrameLink orange infinity-loop brand badge (matches Android launcher icon & Web icon.svg).
+ * FrameLink orange infinity-loop brand badge (matches Android launcher icon).
  */
 @Composable
 fun FrameLinkBrandBadge(

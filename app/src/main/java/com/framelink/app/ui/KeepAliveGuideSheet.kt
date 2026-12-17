@@ -24,7 +24,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,12 +44,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.framelink.app.ui.theme.AccentCyan
 import com.framelink.app.ui.theme.LiquidGlassCard
+import com.framelink.app.ui.theme.LiquidGlassChip
+import com.framelink.app.ui.theme.SilkBackdropCapabilities
+import com.framelink.app.ui.theme.SilkBackdropMode
+import com.framelink.app.ui.theme.SilkBackdropSettings
 import com.framelink.app.ui.theme.StatusAmber
 import com.framelink.app.ui.theme.StatusGreen
 import com.framelink.app.ui.theme.SurfaceCard
 import com.framelink.app.ui.theme.TextPrimary
 import com.framelink.app.ui.theme.TextSecondary
-import com.framelink.app.ui.theme.WaterRippleSettings
+import com.framelink.app.ui.theme.glass.LiquidGlassTier
+import com.framelink.app.ui.theme.glass.LiquidGlassTierResolver
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,13 +66,30 @@ fun KeepAliveGuideSheet(
 
     var batteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimization(context)) }
     var notificationsGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
-    val waterRippleEnabled by WaterRippleSettings.enabledFlow.collectAsState()
+    val silkMode by SilkBackdropSettings.modeFlow.collectAsState()
+    var activeGlassTier by remember(silkMode) {
+        mutableStateOf(
+            LiquidGlassTierResolver.resolveTier(
+                userMode = silkMode,
+                isPowerSaveMode = SilkBackdropCapabilities.isPowerSaveMode(context),
+                animatorDurationScale = SilkBackdropCapabilities.readAnimatorDurationScale(context),
+                thermalStatus = SilkBackdropCapabilities.readThermalStatus(context)
+            )
+        )
+    }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, silkMode) {
+        SilkBackdropSettings.ensureInitialized(context)
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 batteryIgnored = isIgnoringBatteryOptimization(context)
                 notificationsGranted = hasNotificationPermission(context)
+                activeGlassTier = LiquidGlassTierResolver.resolveTier(
+                    userMode = silkMode,
+                    isPowerSaveMode = SilkBackdropCapabilities.isPowerSaveMode(context),
+                    animatorDurationScale = SilkBackdropCapabilities.readAnimatorDurationScale(context),
+                    thermalStatus = SilkBackdropCapabilities.readThermalStatus(context)
+                )
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -141,31 +162,61 @@ fun KeepAliveGuideSheet(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 24.dp
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = "静态页水波纹背景动效",
+                            text = "首页背景动效与磨砂玻璃",
                             style = MaterialTheme.typography.labelLarge,
                             color = TextPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = "手指划过静态页背景泛起涟漪；静止零耗电，低端机或省电模式自动关闭，直播画面永不启用。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
+                        if (silkMode != SilkBackdropMode.OFF &&
+                            (activeGlassTier == LiquidGlassTier.TIER_3_SIMULATED_FROZEN ||
+                                activeGlassTier == LiquidGlassTier.TIER_4_DARK_POWER_SAVE)
+                        ) {
+                            Text(
+                                text = if (activeGlassTier == LiquidGlassTier.TIER_4_DARK_POWER_SAVE) {
+                                    "高温已自动降为深色省电"
+                                } else {
+                                    "省电/温控已自动冻结"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusAmber
+                            )
+                        }
                     }
-                    Switch(
-                        checked = waterRippleEnabled,
-                        onCheckedChange = { WaterRippleSettings.setEnabled(context, it) }
+                    Text(
+                        text = when (silkMode) {
+                            SilkBackdropMode.FULL -> "丝绸柔和流动 + 轻盈触控波纹 + 首页共享磨砂玻璃；推流与直播全屏零模糊。"
+                            SilkBackdropMode.STATIC -> "单帧静态丝绸与缓存磨砂玻璃，静置零帧率重算；推流与直播全屏零模糊。"
+                            SilkBackdropMode.OFF -> "纯深海幽蓝底色与高对比纯色卡片，零模糊零动画，最低功耗。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SilkBackdropMode.entries.forEach { mode ->
+                            LiquidGlassChip(
+                                label = mode.label,
+                                selected = silkMode == mode,
+                                height = 38.dp,
+                                modifier = Modifier.weight(1f),
+                                onClick = { SilkBackdropSettings.setMode(context, mode) }
+                            )
+                        }
+                    }
                 }
             }
 

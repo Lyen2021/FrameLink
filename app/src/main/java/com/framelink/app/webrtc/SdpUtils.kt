@@ -6,27 +6,20 @@ object SdpUtils {
 
     /**
      * Tunes WebRTC SDP for high-motion 1080p60 gaming:
-     * 1. Injects start/min/max bitrate parameters on H.264 / H.265 fmtp lines.
-     *    When [forceStartBitrate8000] is true (Web receiver mode), locks initial start bitrate
-     *    to at least 8000 kbps so browser decoders lock crisp immediately.
+     * 1. Injects start/min/max bitrate parameters on H.265 (HEVC) / H.264 fmtp lines.
      * 2. Configures Opus for crisp 48kHz stereo game audio (128 kbps, DTX off).
      */
     fun tuneSdpForGaming(
         sdp: String,
         targetBitrateMbps: Int,
-        stereoAudio: Boolean = true,
-        forceStartBitrate8000: Boolean = false
+        stereoAudio: Boolean = true
     ): String {
         val lines = sdp.split("\r\n", "\n").toMutableList()
-        val startKbps = if (forceStartBitrate8000) {
-            maxOf(8_000, targetBitrateMbps * 1000)
-        } else {
-            (targetBitrateMbps * 850).coerceAtLeast(2500)
-        }
+        val startKbps = (targetBitrateMbps * 850).coerceAtLeast(2500)
         val minKbps = (targetBitrateMbps * 500).coerceAtLeast(1500)
         val maxKbps = maxOf(targetBitrateMbps * 1000, MAX_HEADROOM_BITRATE_KBPS)
 
-        val videoPayloadTypes = findPayloadTypes(lines, setOf("H264", "H265"))
+        val videoPayloadTypes = findPayloadTypes(lines, setOf("H265", "HEVC", "H264"))
         val opusPayloadTypes = if (stereoAudio) findPayloadTypes(lines, setOf("opus")) else emptySet()
 
         val result = ArrayList<String>(lines.size + 4)

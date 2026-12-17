@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -24,6 +25,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,11 +43,11 @@ import com.framelink.app.ui.theme.AccentCyan
 import com.framelink.app.ui.theme.AppIcons
 import com.framelink.app.ui.theme.FrameLinkBrandBadge
 import com.framelink.app.ui.theme.LiquidGlassBackdrop
-import com.framelink.app.ui.theme.LiquidGlassCard
-import com.framelink.app.ui.theme.LiquidGlassPill
 import com.framelink.app.ui.theme.StatusGreen
 import com.framelink.app.ui.theme.TextPrimary
 import com.framelink.app.ui.theme.TextSecondary
+import com.framelink.app.ui.theme.glass.HomeLiquidGlassCard
+import com.framelink.app.ui.theme.glass.HomeLiquidGlassPill
 
 @Composable
 fun HomeScreen(
@@ -53,8 +57,16 @@ fun HomeScreen(
     onOpenLogs: () -> Unit
 ) {
     val logEnabled by FrameLinkLog.enabledFlow.collectAsState()
+    var showSettingsSheet by remember { mutableStateOf(false) }
 
-    LiquidGlassBackdrop {
+    if (showSettingsSheet) {
+        KeepAliveGuideSheet(onDismiss = { showSettingsSheet = false })
+    }
+
+    LiquidGlassBackdrop(
+        animateAllowed = true,
+        enableSharedGlassSource = true
+    ) {
         Scaffold(
             containerColor = Color.Transparent
         ) { innerPadding ->
@@ -89,33 +101,61 @@ fun HomeScreen(
                             }
                         }
 
-                        LiquidGlassPill(
-                            onClick = onOpenLogs
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            HomeLiquidGlassPill(
+                                onClick = { showSettingsSheet = true }
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(if (logEnabled) StatusGreen else TextSecondary.copy(alpha = 0.65f))
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(
-                                    imageVector = AppIcons.Terminal,
-                                    contentDescription = "诊断日志",
-                                    tint = AccentCyan,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = "日志",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TextPrimary,
-                                    fontWeight = FontWeight.Medium
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Settings,
+                                        contentDescription = "设置",
+                                        tint = AccentCyan,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "设置",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+
+                            HomeLiquidGlassPill(
+                                onClick = onOpenLogs
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (logEnabled) StatusGreen else TextSecondary.copy(alpha = 0.65f))
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = AppIcons.Terminal,
+                                        contentDescription = "诊断日志",
+                                        tint = AccentCyan,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "日志",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
                     }
@@ -127,9 +167,9 @@ fun HomeScreen(
                         } else {
                             senderState.serverAddress
                         }
-                        LiquidGlassCard(
+                        HomeLiquidGlassCard(
                             modifier = Modifier.fillMaxWidth(),
-                            cornerRadius = 24.dp,
+                            cornerRadius = 26.dp,
                             accentBorderColor = StatusGreen,
                             onClick = onOpenSender
                         ) {
@@ -190,7 +230,7 @@ fun HomeScreen(
                 }
 
                 Text(
-                    text = "纯 P2P 直连（IPv6 + 多组 STUN 无中转）· 支持安卓 H.264/H.265 与网页低延迟观看",
+                    text = "纯 P2P 安卓互推（IPv6 + 多组 STUN 无中转）· 支持 H.265 主力硬编与局域网直连",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary.copy(alpha = 0.78f)
                 )
@@ -207,7 +247,7 @@ private fun ModeEntryCard(
     accent: Color,
     onClick: () -> Unit
 ) {
-    LiquidGlassCard(
+    HomeLiquidGlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 26.dp,
         onClick = onClick

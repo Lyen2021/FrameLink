@@ -6,6 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.framelink.app.logging.BaselineMetricsCollector
+import com.framelink.app.logging.BaselineRole
 import com.framelink.app.logging.FrameLinkLog
 import com.framelink.app.logging.LogSanitizer
 import com.framelink.app.model.ConnectionMode
@@ -18,12 +20,14 @@ import com.framelink.app.model.ViewerVolumeSettings
 import com.framelink.app.signaling.LanDiscoveryListener
 import com.framelink.app.signaling.LanGuestSignalingClient
 import com.framelink.app.signaling.MqttSignalingClient
+import com.framelink.app.signaling.MqttWarmConnectionPool
 import com.framelink.app.signaling.NetworkUtils
 import com.framelink.app.signaling.RoomTopicBuilder
 import com.framelink.app.signaling.SignalingClient
 import com.framelink.app.signaling.SignalingListener
 import com.framelink.app.signaling.SignalingMessage
 import com.framelink.app.webrtc.IceServersConfig
+import com.framelink.app.webrtc.NetworkPowerLocks
 import com.framelink.app.webrtc.PcmAudioMixer
 import com.framelink.app.webrtc.VideoCodecCapability
 import com.framelink.app.webrtc.ViewerWebRtcSession
@@ -60,9 +64,19 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
     )
     val state: StateFlow<ViewerState> = _state.asStateFlow()
 
+    /**
+     * Dedicated 1Hz telemetry stream decoupled from ViewerState so periodic stats ticks
+     * only recompose the small HUD capsule / open sidebar card — never ViewerFullscreenStage.
+     */
+    private val _statsFlow = MutableStateFlow(ViewerStats())
+    val statsFlow: StateFlow<ViewerStats> = _statsFlow.asStateFlow()
+
+    private val networkPowerLocks = NetworkPowerLocks(application, "观看端")
+
     private var discoveryListener: LanDiscoveryListener? = null
     private var signalingClient: SignalingClient? = null
     private var webrtcSession: ViewerWebRtcSession? = null
+    private var baselineCollector: BaselineMetricsCollector? = null
 
     private var remoteVideoTrack: VideoTrack? = null
     private var attachedSink: VideoSink? = null
@@ -100,6 +114,10 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
     fun stopDiscovery() {
         discoveryListener?.stop()
         discoveryListener = null
+    }
+
+    fun prewarmPublicSignaling() {
+        MqttWarmConnectionPool.prewarm()
     }
 
     fun connectByRoomCode(rawRoomCode: String) {
@@ -152,6 +170,19 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
         val isPublic = mode == ConnectionMode.PUBLIC_ROOM
         val newSessionId = sessionSeq.incrementAndGet()
         val supportsH265Decode = VideoCodecCapability.supportsHardwareH265Decode()
+
+        val collector = BaselineMetricsCollector.createForAndroid(
+            context = getApplication(),
+            role = BaselineRole.VIEWER,
+            modeLabel = mode.name,
+            targetLabel = displayTarget
+        )
+        baselineCollector = collector
+        collector.markT0Start()
+        collector.startResourceSampling()
+        networkPowerLocks.acquire(withCpuWakeLock = false)
+        _statsFlow.value = ViewerStats()
+
         FrameLinkLog.i(FrameLinkLog.TAG_CONN) {
             "观看端开始连接 #$newSessionId: mode=${mode.name} target=${LogSanitizer.maskIpsInText(displayTarget)} h265Dec=$supportsH265Decode"
         }
@@ -232,10 +263,16 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                     val lossStr = String.format("%.1f%%", newStats.packetLossPercent)
                     "RX ${newStats.resolutionText} ${fpsStr}fps ${mbpsStr}Mbps rtt=$rttStr loss=$lossStr codec=${newStats.codecName} path=${newStats.iceConnectionType}"
                 }
-                _state.update { current ->
-                    if (current.sessionId != newSessionId) return@update current
-                    val gotFrame = current.hasFirstFrame || (newStats.width > 0 && newStats.height > 0)
-                    current.copy(stats = newStats, hasFirstFrame = gotFrame)
+                if (_state.value.sessionId != newSessionId) return@ViewerWebRtcSession
+                _statsFlow.value = newStats
+                if (newStats.width > 0 && newStats.height > 0) {
+                    collector.markFirstFrameRendered()
+                    if (!_state.value.hasFirstFrame) {
+                        _state.update { current ->
+                            if (current.sessionId != newSessionId || current.hasFirstFrame) current
+                            else current.copy(hasFirstFrame = true)
+                        }
+                    }
                 }
             },
             onControlChannelReady = {
@@ -277,7 +314,8 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                             ?: "网络中断超过 10 秒未能自动恢复，请确认网络稳定后点击重新加入。"
                     )
                 }
-            }
+            },
+            baselineCollector = collector
         )
         webrtcSession = session
 
@@ -291,6 +329,7 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
 
         client.start(object : SignalingListener {
             override fun onReady() {
+                collector.markMqttReady()
                 mainHandler.post {
                     if (_state.value.sessionId != newSessionId) return@post
                     _state.update {
@@ -301,8 +340,7 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                     val joinMsg = SignalingMessage.join(
                         deviceName = deviceName,
                         room = roomCode.ifBlank { null },
-                        supportsH265 = supportsH265Decode,
-                        clientType = SignalingMessage.CLIENT_ANDROID
+                        supportsH265 = supportsH265Decode
                     )
                     signalingClient?.send(joinMsg)
 
@@ -349,14 +387,9 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                         SignalingMessage.TYPE_ERROR -> {
                             receivedRoomReply = true
                             cancelGuardTimers()
-                            val title = if (message.errorCode == SignalingMessage.ERROR_RECEIVER_MISMATCH) {
-                                "接收端类型不匹配"
-                            } else {
-                                "房间拒绝加入"
-                            }
                             failWithDiagnosis(
-                                title = title,
-                                detail = message.reason ?: "发送端配置与当前观看端不匹配，请检查发送端「接收端类型」设置。"
+                                title = "房间拒绝加入",
+                                detail = message.reason ?: "发送端拒绝加入，请核对房间号或稍后重试。"
                             )
                         }
                         SignalingMessage.TYPE_OFFER -> {
@@ -421,6 +454,7 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun failWithDiagnosis(title: String, detail: String) {
         FrameLinkLog.w(FrameLinkLog.TAG_CONN) { "观看端连接失败诊断: $title | ${detail.replace("\n", " ")}" }
+        baselineCollector?.finishSession("failed:$title")
         disconnect(resetStatus = false)
         _state.update {
             it.copy(
@@ -466,6 +500,7 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun notifyFirstFrameRendered() {
+        baselineCollector?.markFirstFrameRendered()
         val hadFirst = _state.value.hasFirstFrame
         if (!hadFirst) {
             FrameLinkLog.i(FrameLinkLog.TAG_CONN) { "观看端首帧画面已渲染" }
@@ -575,6 +610,12 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
         webrtcSession = null
         runCatching { session?.dispose() }
 
+        val collector = baselineCollector
+        baselineCollector = null
+        runCatching { collector?.dispose(info ?: "viewer_disconnect") }
+        runCatching { networkPowerLocks.release() }
+        _statsFlow.value = ViewerStats()
+
         if (resetStatus) {
             _state.update {
                 it.copy(
@@ -596,6 +637,7 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         stopDiscovery()
         disconnect(resetStatus = false)
+        MqttWarmConnectionPool.releaseIdle()
         super.onCleared()
     }
 }

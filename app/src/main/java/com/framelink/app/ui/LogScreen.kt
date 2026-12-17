@@ -105,7 +105,9 @@ fun LogScreen(
             LogFilter.CONN -> entries.filter {
                 it.tag == FrameLinkLog.TAG_CONN || it.tag == FrameLinkLog.TAG_AUDIO
             }
-            LogFilter.STATS -> entries.filter { it.tag == FrameLinkLog.TAG_STATS }
+            LogFilter.STATS -> entries.filter {
+                it.tag == FrameLinkLog.TAG_STATS || it.tag == FrameLinkLog.TAG_BASELINE
+            }
             LogFilter.WARN_ERR -> entries.filter {
                 it.level == LogLevel.WARN ||
                     it.level == LogLevel.ERROR ||
@@ -153,7 +155,7 @@ fun LogScreen(
         }
     }
 
-    LiquidGlassBackdrop {
+    LiquidGlassBackdrop(animateAllowed = false) {
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
@@ -364,7 +366,8 @@ private fun LogEntryRow(entry: LogEntry) {
         LogLevel.ERROR -> StatusRed
         LogLevel.WARN -> StatusAmber
         LogLevel.INFO -> when (entry.tag) {
-            FrameLinkLog.TAG_STATS -> StatusGreen
+            FrameLinkLog.TAG_STATS,
+            FrameLinkLog.TAG_BASELINE -> StatusGreen
             FrameLinkLog.TAG_CONN -> AccentCyan
             else -> TextPrimary
         }

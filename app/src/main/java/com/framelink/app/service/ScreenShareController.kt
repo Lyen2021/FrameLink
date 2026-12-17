@@ -5,7 +5,6 @@ import com.framelink.app.model.FpsPreset
 import com.framelink.app.model.ResolutionPreset
 import com.framelink.app.model.SenderState
 import com.framelink.app.model.StreamConfig
-import com.framelink.app.model.TargetReceiverType
 import com.framelink.app.model.VideoCodecPreference
 import com.framelink.app.signaling.NetworkUtils
 import com.framelink.app.signaling.RoomTopicBuilder
@@ -37,40 +36,25 @@ object ScreenShareController {
         val ip = NetworkUtils.findLocalLanIpv4()
         val h265Encode = VideoCodecCapability.supportsHardwareH265Encode()
         _state.update { current ->
-            val safeCodec = if (!h265Encode && current.config.codec == VideoCodecPreference.H265) {
-                VideoCodecPreference.H264
+            val needFallback = !h265Encode && current.config.codec == VideoCodecPreference.H265
+            val nextConfig = if (needFallback) {
+                val nextBitrate = if (current.config.bitrateMbps == StreamConfig.DEFAULT_H265_BITRATE_MBPS) {
+                    StreamConfig.DEFAULT_H264_BITRATE_MBPS
+                } else {
+                    current.config.bitrateMbps
+                }
+                current.config.copy(
+                    codec = VideoCodecPreference.H264,
+                    bitrateMbps = nextBitrate
+                )
             } else {
-                current.config.codec
+                current.config
             }
-            val nextConfig = current.config.copy(codec = safeCodec)
             current.copy(
                 lanIp = ip,
                 localSupportsH265Encode = h265Encode,
                 config = nextConfig,
-                activeCodecLabel = nextConfig.effectiveCodec.label
-            )
-        }
-    }
-
-    fun updateTargetReceiver(target: TargetReceiverType) {
-        _state.update { current ->
-            if (current.isSharing || current.isStarting) return@update current
-            val nextConfig = if (target == TargetReceiverType.WEB) {
-                current.config.copy(
-                    targetReceiver = TargetReceiverType.WEB,
-                    connectionMode = ConnectionMode.PUBLIC_ROOM,
-                    codec = VideoCodecPreference.H264,
-                    bitrateMbps = maxOf(StreamConfig.DEFAULT_H264_BITRATE_MBPS, current.config.bitrateMbps)
-                )
-            } else {
-                current.config.copy(targetReceiver = TargetReceiverType.ANDROID)
-            }
-            current.copy(
-                config = nextConfig,
-                activeCodecLabel = nextConfig.effectiveCodec.label,
-                codecFallbackNotice = null,
-                receiverMismatchNotice = null,
-                errorMessage = null
+                activeCodecLabel = nextConfig.codec.label
             )
         }
     }
@@ -78,7 +62,6 @@ object ScreenShareController {
     fun updateConnectionMode(mode: ConnectionMode) {
         _state.update { current ->
             if (current.isSharing || current.isStarting) return@update current
-            if (current.config.targetReceiver == TargetReceiverType.WEB) return@update current
             current.copy(
                 config = current.config.copy(connectionMode = mode),
                 errorMessage = null
@@ -110,10 +93,9 @@ object ScreenShareController {
     fun updateCodec(codec: VideoCodecPreference) {
         _state.update { current ->
             if (current.isSharing || current.isStarting) return@update current
-            if (current.config.targetReceiver == TargetReceiverType.WEB) return@update current
             if (codec == VideoCodecPreference.H265 && !current.localSupportsH265Encode) {
                 return@update current.copy(
-                    codecFallbackNotice = "本机不支持硬件 H.265 编码，已保持 H.264"
+                    codecFallbackNotice = "本机不支持硬件 H.265 编码，已自动回退 H.264"
                 )
             }
             current.copy(
@@ -152,8 +134,7 @@ object ScreenShareController {
         _state.update {
             it.copy(
                 errorMessage = null,
-                codecFallbackNotice = null,
-                receiverMismatchNotice = null
+                codecFallbackNotice = null
             )
         }
     }
@@ -184,9 +165,8 @@ object ScreenShareController {
                 p2pConnected = false,
                 statusText = if (error == null) "未开始共享" else "共享已停止",
                 activeResolution = "",
-                activeCodecLabel = current.config.effectiveCodec.label,
+                activeCodecLabel = current.config.codec.label,
                 codecFallbackNotice = null,
-                receiverMismatchNotice = null,
                 thermalWarning = null,
                 audioWarning = null,
                 singleAppWarning = null,

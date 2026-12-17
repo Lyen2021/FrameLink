@@ -4,13 +4,12 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.projection.MediaProjection
 import android.os.Build
+import com.framelink.app.logging.BaselineMetricsCollector
 import com.framelink.app.logging.FrameLinkLog
 import com.framelink.app.logging.LogSanitizer
 import com.framelink.app.model.StreamConfig
-import com.framelink.app.model.TargetReceiverType
 import com.framelink.app.model.VideoCodecPreference
 import com.framelink.app.model.ViewerStats
-import com.framelink.app.signaling.ReceiverCheckResult
 import com.framelink.app.signaling.ReceiverNegotiator
 import com.framelink.app.signaling.SignalingMessage
 import kotlinx.coroutines.CoroutineScope
@@ -27,9 +26,9 @@ import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
-import org.webrtc.HardwareVideoEncoderFactory
 import org.webrtc.IceCandidate
-import org.webrtc.LowLatencyH264EncoderFactory
+import org.webrtc.LowLatencyHardwareVideoDecoderFactory
+import org.webrtc.LowLatencyHardwareVideoEncoderFactory
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
@@ -54,43 +53,20 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 object WebRtcRuntime {
+    const val LOW_LATENCY_FIELD_TRIALS =
+        "WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:60/" +
+            "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:60/"
+
     private val initialized = AtomicBoolean(false)
 
     fun ensureInitialized(context: Context) {
         if (initialized.compareAndSet(false, true)) {
             val options = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                 .setEnableInternalTracer(false)
+                .setFieldTrials(LOW_LATENCY_FIELD_TRIALS)
                 .createInitializationOptions()
             PeerConnectionFactory.initialize(options)
         }
-    }
-}
-
-/**
- * Hardware encoder factory for Android-to-Android sessions supporting both H.264 High Profile
- * and H.265 (HEVC), falling back to software only if a hardware encoder is unavailable.
- */
-private class HardwarePreferredVideoEncoderFactory(
-    eglContext: EglBase.Context
-) : VideoEncoderFactory {
-    private val hardwareFactory = HardwareVideoEncoderFactory(
-        eglContext,
-        /* enableIntelVp8Encoder = */ false,
-        /* enableH264HighProfile = */ true
-    )
-    private val fallbackFactory = DefaultVideoEncoderFactory(
-        eglContext,
-        /* enableIntelVp8Encoder = */ false,
-        /* enableH264HighProfile = */ true
-    )
-
-    override fun createEncoder(info: VideoCodecInfo): VideoEncoder? {
-        return hardwareFactory.createEncoder(info) ?: fallbackFactory.createEncoder(info)
-    }
-
-    override fun getSupportedCodecs(): Array<VideoCodecInfo> {
-        val hw = hardwareFactory.supportedCodecs
-        return if (hw.isNotEmpty()) hw else fallbackFactory.supportedCodecs
     }
 }
 
@@ -106,8 +82,8 @@ class SenderWebRtcSession(
     private val onActiveCodecChanged: (codecLabel: String, fallbackNotice: String?) -> Unit,
     private val onAudioWarning: (String?) -> Unit,
     private val onSingleAppWarning: (String?) -> Unit,
-    private val onReceiverMismatch: (String?) -> Unit = {},
-    private val onProjectionStopped: () -> Unit
+    private val onProjectionStopped: () -> Unit,
+    private val baselineCollector: BaselineMetricsCollector? = null
 ) {
     private val disposed = AtomicBoolean(false)
     private val iceLock = Any()
@@ -118,7 +94,7 @@ class SenderWebRtcSession(
     @Volatile
     private var currentMicEnabled = initialConfig.captureMicrophone
     @Volatile
-    private var negotiatedCodec: VideoCodecPreference = initialConfig.effectiveCodec
+    private var negotiatedCodec: VideoCodecPreference = initialConfig.codec
 
     private val eglBase: EglBase
     private val audioCapturer: InternalAudioCapturer
@@ -167,11 +143,7 @@ class SenderWebRtcSession(
             .createAudioDeviceModule()
         audioDeviceModule.setAudioRecordEnabled(false)
 
-        val encoderFactory: VideoEncoderFactory = if (initialConfig.disableBFramesLowLatency) {
-            LowLatencyH264EncoderFactory(eglBase.eglBaseContext)
-        } else {
-            HardwarePreferredVideoEncoderFactory(eglBase.eglBaseContext)
-        }
+        val encoderFactory: VideoEncoderFactory = LowLatencyHardwareVideoEncoderFactory(eglBase.eglBaseContext)
 
         factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioDeviceModule)
@@ -222,10 +194,15 @@ class SenderWebRtcSession(
 
     fun startPeerSession(viewerSupportsH265: Boolean = false) {
         if (disposed.get()) return
-        closePeerConnectionOnly()
+        closePeerConnectionOnly("peer_restarted")
+        audioCapturer.flushForNewSession()
+        baselineCollector?.beginSenderPeerRun()
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            iceCandidatePoolSize = 4
             iceTransportsType = PeerConnection.IceTransportsType.ALL
             candidateNetworkPolicy = PeerConnection.CandidateNetworkPolicy.ALL
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
@@ -235,6 +212,7 @@ class SenderWebRtcSession(
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
                 if (!disposed.get()) {
+                    baselineCollector?.markFirstLocalIce()
                     FrameLinkLog.d(FrameLinkLog.TAG_ICE) {
                         "发送端本地 ICE: ${LogSanitizer.summarizeIceCandidate(candidate.sdp)}"
                     }
@@ -249,6 +227,7 @@ class SenderWebRtcSession(
                     when (newState) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
+                            baselineCollector?.markIceConnected()
                             cancelSenderIceRecoveryJobs()
                             val recoveredMs = synchronized(iceRestartLock) {
                                 iceRestartPolicy.onConnected(System.currentTimeMillis())
@@ -305,30 +284,23 @@ class SenderWebRtcSession(
         )
         videoSender = videoTransceiver?.sender
 
-        if (initialConfig.targetReceiver == TargetReceiverType.WEB) {
-            // Web receiver: strictly force H.264 Constrained Baseline (zero B-frames) + 8000k start bitrate
-            negotiatedCodec = VideoCodecPreference.H264
-            configureH264OnlyCodecPreferences(videoTransceiver)
-            onActiveCodecChanged("H.264", null)
-        } else {
-            // Android receiver: freely negotiate H.264 or H.265 based on sender choice & hardware capabilities
-            val wantH265 = initialConfig.codec == VideoCodecPreference.H265
-            val useH265 = configureAndroidVideoCodecPreferences(
-                transceiver = videoTransceiver,
-                wantH265 = wantH265,
-                viewerSupportsH265 = viewerSupportsH265
-            )
-            negotiatedCodec = if (useH265) VideoCodecPreference.H265 else VideoCodecPreference.H264
-            if (wantH265 && !useH265) {
-                val notice = if (!viewerSupportsH265) {
-                    "安卓观看端不支持硬件 H.265 解码，已自动平滑回退至 H.264"
-                } else {
-                    "本机暂不支持 WebRTC 硬件 H.265 编码，已自动回退至 H.264"
-                }
-                onActiveCodecChanged("H.264", notice)
+        // Android-to-Android: prefer H.265 when hardware-supported on both ends, fallback smoothly to H.264
+        val wantH265 = initialConfig.codec == VideoCodecPreference.H265
+        val useH265 = configureVideoCodecPreferences(
+            transceiver = videoTransceiver,
+            wantH265 = wantH265,
+            viewerSupportsH265 = viewerSupportsH265
+        )
+        negotiatedCodec = if (useH265) VideoCodecPreference.H265 else VideoCodecPreference.H264
+        if (wantH265 && !useH265) {
+            val notice = if (!viewerSupportsH265) {
+                "观看端暂不支持硬件 H.265 解码，已自动平滑回退至 H.264"
             } else {
-                onActiveCodecChanged(negotiatedCodec.label, null)
+                "本机暂不支持 WebRTC 硬件 H.265 编码，已自动回退至 H.264"
             }
+            onActiveCodecChanged("H.264", notice)
+        } else {
+            onActiveCodecChanged(negotiatedCodec.label, null)
         }
 
         audioTrack?.let { track ->
@@ -382,18 +354,17 @@ class SenderWebRtcSession(
                 val tunedSdp = SdpUtils.tuneSdpForGaming(
                     sdp = desc.description,
                     targetBitrateMbps = currentBitrateMbps,
-                    stereoAudio = initialConfig.captureInternalAudio || initialConfig.captureMicrophone,
-                    forceStartBitrate8000 = initialConfig.forceStartBitrate8000Kbps
+                    stereoAudio = initialConfig.captureInternalAudio || initialConfig.captureMicrophone
                 )
                 val tunedDesc = SessionDescription(desc.type, tunedSdp)
                 pc.setLocalDescription(object : SimpleSdpObserver("sender_setLocalDesc") {
                     override fun onSetSuccess() {
                         if (!disposed.get()) {
+                            baselineCollector?.markSdpOfferEvent()
                             onSendSignaling(
                                 SignalingMessage.offer(
                                     sdp = tunedSdp,
-                                    codec = negotiatedCodec.name,
-                                    targetReceiver = initialConfig.targetReceiver.wireValue
+                                    codec = negotiatedCodec.name
                                 )
                             )
                         }
@@ -403,7 +374,7 @@ class SenderWebRtcSession(
         }, offerConstraints)
     }
 
-    private fun configureAndroidVideoCodecPreferences(
+    private fun configureVideoCodecPreferences(
         transceiver: RtpTransceiver?,
         wantH265: Boolean,
         viewerSupportsH265: Boolean
@@ -444,28 +415,6 @@ class SenderWebRtcSession(
         }.getOrDefault(false)
     }
 
-    private fun configureH264OnlyCodecPreferences(transceiver: RtpTransceiver?) {
-        if (transceiver == null) return
-        runCatching {
-            val capabilities = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
-            val codecs = capabilities?.codecs ?: return
-
-            val h264Baseline = codecs.filter {
-                it.mimeType.equals("video/H264", ignoreCase = true) &&
-                    it.parameters["profile-level-id"]?.startsWith("42e0", ignoreCase = true) == true
-            }
-            val h264Other = codecs.filter {
-                it.mimeType.equals("video/H264", ignoreCase = true) && it !in h264Baseline
-            }
-            val rtx = codecs.filter { it.mimeType.equals("video/rtx", ignoreCase = true) }
-
-            val h264Only = h264Baseline + h264Other + rtx
-            if (h264Only.isNotEmpty()) {
-                transceiver.setCodecPreferences(h264Only)
-            }
-        }
-    }
-
     fun updateBitrate(bitrateMbps: Int) {
         currentBitrateMbps = bitrateMbps
         applyVideoBitrateParameters(bitrateMbps)
@@ -500,11 +449,7 @@ class SenderWebRtcSession(
 
         val maxBps = bitrateMbps * 1_000_000
         val minBps = maxOf(1_500_000, bitrateMbps * 500_000)
-        val startBps = if (initialConfig.forceStartBitrate8000Kbps) {
-            maxOf(8_000_000, maxBps)
-        } else {
-            maxOf(2_000_000, bitrateMbps * 850_000)
-        }
+        val startBps = maxOf(2_000_000, bitrateMbps * 850_000)
 
         runCatching {
             val params = sender.parameters
@@ -532,47 +477,32 @@ class SenderWebRtcSession(
             SignalingMessage.TYPE_JOIN -> {
                 val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
                 val viewerSupportsH265 = message.supportsH265 == true
-                val check = ReceiverNegotiator.evaluateJoin(
+                val negotiation = ReceiverNegotiator.negotiateCodec(
                     config = initialConfig,
-                    viewerClientTypeRaw = message.clientType,
                     viewerSupportsH265 = viewerSupportsH265,
                     senderSupportsH265 = VideoCodecCapability.supportsHardwareH265Encode()
                 )
-                when (check) {
-                    is ReceiverCheckResult.Mismatched -> {
-                        FrameLinkLog.w(FrameLinkLog.TAG_CONN) {
-                            "接收端类型不匹配: senderTarget=${initialConfig.targetReceiver.wireValue} viewerClient=${message.clientType ?: "android"}"
-                        }
-                        onReceiverMismatch(check.senderWarningMessage)
-                        onSendSignaling(
-                            SignalingMessage.error(
-                                reason = check.viewerErrorMessage,
-                                errorCode = SignalingMessage.ERROR_RECEIVER_MISMATCH,
-                                targetReceiver = initialConfig.targetReceiver.wireValue,
-                                codec = initialConfig.effectiveCodec.name
-                            )
-                        )
-                    }
-                    is ReceiverCheckResult.Matched -> {
-                        onReceiverMismatch(null)
-                        onSendSignaling(
-                            SignalingMessage.roomAck(
-                                deviceName = deviceName,
-                                room = roomCode.ifBlank { null },
-                                targetReceiver = initialConfig.targetReceiver.wireValue,
-                                codec = check.negotiatedCodec.name
-                            )
-                        )
-                        startPeerSession(viewerSupportsH265 = viewerSupportsH265)
-                    }
-                }
+                onSendSignaling(
+                    SignalingMessage.roomAck(
+                        deviceName = deviceName,
+                        room = roomCode.ifBlank { null },
+                        codec = negotiation.negotiatedCodec.name
+                    )
+                )
+                startPeerSession(viewerSupportsH265 = viewerSupportsH265)
             }
             SignalingMessage.TYPE_ANSWER -> {
                 val sdp = message.sdp ?: return
                 val pc = peerConnection ?: return
-                if (initialConfig.targetReceiver == TargetReceiverType.ANDROID &&
-                    initialConfig.codec == VideoCodecPreference.H265 &&
-                    !sdp.contains("H265/90000", ignoreCase = true)
+                if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                    FrameLinkLog.d(FrameLinkLog.TAG_SIG) {
+                        "忽略过期 Answer（当前信令状态=${pc.signalingState()}）"
+                    }
+                    return
+                }
+                if (initialConfig.codec == VideoCodecPreference.H265 &&
+                    !sdp.contains("H265/90000", ignoreCase = true) &&
+                    !sdp.contains("HEVC/90000", ignoreCase = true)
                 ) {
                     negotiatedCodec = VideoCodecPreference.H264
                     onActiveCodecChanged("H.264", "对端协商未启用 H.265，已自动使用 H.264")
@@ -580,11 +510,11 @@ class SenderWebRtcSession(
                 val tuned = SdpUtils.tuneSdpForGaming(
                     sdp = sdp,
                     targetBitrateMbps = currentBitrateMbps,
-                    stereoAudio = initialConfig.captureInternalAudio || initialConfig.captureMicrophone,
-                    forceStartBitrate8000 = initialConfig.forceStartBitrate8000Kbps
+                    stereoAudio = initialConfig.captureInternalAudio || initialConfig.captureMicrophone
                 )
                 pc.setRemoteDescription(object : SimpleSdpObserver("sender_setRemoteAnswer") {
                     override fun onSetSuccess() {
+                        baselineCollector?.markSdpAnswerEvent()
                         val queued: List<IceCandidate>
                         synchronized(iceLock) {
                             remoteDescriptionSet = true
@@ -598,6 +528,7 @@ class SenderWebRtcSession(
             }
             SignalingMessage.TYPE_ICE -> {
                 val candidateStr = message.candidate ?: return
+                baselineCollector?.markFirstRemoteIce()
                 FrameLinkLog.d(FrameLinkLog.TAG_ICE) {
                     "发送端远端 ICE: ${LogSanitizer.summarizeIceCandidate(candidateStr)}"
                 }
@@ -624,7 +555,7 @@ class SenderWebRtcSession(
                 FrameLinkLog.i(FrameLinkLog.TAG_ICE) { "发送端收到观看端 restartIce 请求: $reason" }
                 triggerSenderIceRestart("viewer_requested:$reason")
             }
-            SignalingMessage.TYPE_BYE -> closePeerConnectionOnly()
+            SignalingMessage.TYPE_BYE -> closePeerConnectionOnly("viewer_bye")
         }
     }
 
@@ -712,8 +643,7 @@ class SenderWebRtcSession(
                 val tunedSdp = SdpUtils.tuneSdpForGaming(
                     sdp = desc.description,
                     targetBitrateMbps = currentBitrateMbps,
-                    stereoAudio = initialConfig.captureInternalAudio || initialConfig.captureMicrophone,
-                    forceStartBitrate8000 = initialConfig.forceStartBitrate8000Kbps
+                    stereoAudio = initialConfig.captureInternalAudio || initialConfig.captureMicrophone
                 )
                 val tunedDesc = SessionDescription(desc.type, tunedSdp)
                 pc.setLocalDescription(object : SimpleSdpObserver("sender_setLocalRestartOffer") {
@@ -723,8 +653,7 @@ class SenderWebRtcSession(
                                 SignalingMessage.offer(
                                     sdp = tunedSdp,
                                     iceRestart = true,
-                                    codec = negotiatedCodec.name,
-                                    targetReceiver = initialConfig.targetReceiver.wireValue
+                                    codec = negotiatedCodec.name
                                 )
                             )
                         }
@@ -753,6 +682,7 @@ class SenderWebRtcSession(
                 pc.getStats { report ->
                     if (!disposed.get() && FrameLinkLog.enabled) {
                         logSenderStatsReport(report)
+                        baselineCollector?.onRtcStatsReport(report)
                     }
                 }
             }
@@ -808,7 +738,8 @@ class SenderWebRtcSession(
         }
     }
 
-    fun closePeerConnectionOnly() {
+    fun closePeerConnectionOnly(reason: String = "peer_closed") {
+        baselineCollector?.finishSenderPeerRun(reason)
         cancelSenderIceRecoveryJobs()
         synchronized(iceRestartLock) {
             iceRestartPolicy.reset()
@@ -838,7 +769,7 @@ class SenderWebRtcSession(
         senderStatsJob?.cancel()
         senderStatsScope.cancel()
         runCatching { audioCapturer.stop() }
-        closePeerConnectionOnly()
+        closePeerConnectionOnly("sender_disposed")
         runCatching { screenCapturer.stopCapture() }
         runCatching { screenCapturer.dispose() }
         runCatching { videoTrack.setEnabled(false) }
@@ -864,7 +795,8 @@ class ViewerWebRtcSession(
     private val onControlChannelReady: () -> Unit = {},
     private val onSenderAudioStateChanged: (internalAudioActive: Boolean, micActive: Boolean) -> Unit = { _, _ -> },
     private val onIceRecoveryStateChanged: (recovering: Boolean) -> Unit = {},
-    private val onIceRecoveryFailed: () -> Unit = {}
+    private val onIceRecoveryFailed: () -> Unit = {},
+    private val baselineCollector: BaselineMetricsCollector? = null
 ) {
     private val disposed = AtomicBoolean(false)
     private val iceLock = Any()
@@ -914,7 +846,7 @@ class ViewerWebRtcSession(
             .createAudioDeviceModule()
         audioDeviceModule.setAudioRecordEnabled(false)
 
-        val decoderFactory: VideoDecoderFactory = DefaultVideoDecoderFactory(sharedEglContext)
+        val decoderFactory: VideoDecoderFactory = LowLatencyHardwareVideoDecoderFactory(sharedEglContext)
         factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioDeviceModule)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(sharedEglContext, false, true))
@@ -923,6 +855,9 @@ class ViewerWebRtcSession(
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            iceCandidatePoolSize = 4
             iceTransportsType = PeerConnection.IceTransportsType.ALL
             candidateNetworkPolicy = PeerConnection.CandidateNetworkPolicy.ALL
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
@@ -932,6 +867,7 @@ class ViewerWebRtcSession(
         peerConnection = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
                 if (!disposed.get()) {
+                    baselineCollector?.markFirstLocalIce()
                     iceAnalyzer.recordLocal(candidate.sdp)
                     FrameLinkLog.d(FrameLinkLog.TAG_ICE) {
                         "观看端本地 ICE: ${LogSanitizer.summarizeIceCandidate(candidate.sdp)}"
@@ -962,6 +898,7 @@ class ViewerWebRtcSession(
                     when (newState) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
+                            baselineCollector?.markIceConnected()
                             cancelViewerIceRecoveryJobs()
                             val recoveredMs = synchronized(iceRestartLock) {
                                 iceRestartPolicy.onConnected(System.currentTimeMillis())
@@ -1046,6 +983,7 @@ class ViewerWebRtcSession(
         when (message.type) {
             SignalingMessage.TYPE_OFFER -> {
                 val sdp = message.sdp ?: return
+                baselineCollector?.markSdpOfferEvent()
                 if (message.iceRestart == true) {
                     FrameLinkLog.i(FrameLinkLog.TAG_ICE) { "观看端收到发送端 restartIce Offer，重新协商中" }
                 }
@@ -1076,6 +1014,7 @@ class ViewerWebRtcSession(
                                 pc.setLocalDescription(object : SimpleSdpObserver("viewer_setLocalAnswer") {
                                     override fun onSetSuccess() {
                                         if (!disposed.get()) {
+                                            baselineCollector?.markSdpAnswerEvent()
                                             onSendSignaling(SignalingMessage.answer(tuned))
                                         }
                                     }
@@ -1087,6 +1026,7 @@ class ViewerWebRtcSession(
             }
             SignalingMessage.TYPE_ICE -> {
                 val candidateStr = message.candidate ?: return
+                baselineCollector?.markFirstRemoteIce()
                 iceAnalyzer.recordRemote(candidateStr)
                 FrameLinkLog.d(FrameLinkLog.TAG_ICE) {
                     "观看端远端 ICE: ${LogSanitizer.summarizeIceCandidate(candidateStr)}"
@@ -1118,6 +1058,9 @@ class ViewerWebRtcSession(
                 val pc = peerConnection ?: continue
                 pc.getStats { report ->
                     if (!disposed.get()) {
+                        if (FrameLinkLog.enabled) {
+                            baselineCollector?.onRtcStatsReport(report)
+                        }
                         val raw = extractRawStats(report)
                         val failed = currentIceState == PeerConnection.IceConnectionState.FAILED ||
                             currentIceState == PeerConnection.IceConnectionState.DISCONNECTED

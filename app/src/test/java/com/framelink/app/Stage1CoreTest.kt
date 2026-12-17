@@ -149,19 +149,11 @@ class Stage1CoreTest {
         assertTrue(tunedAndroid.contains("x-google-start-bitrate=6800"))
         assertTrue(tunedAndroid.contains("x-google-min-bitrate=4000"))
         assertTrue(tunedAndroid.contains("x-google-max-bitrate=15000"))
-
-        val tunedWeb = SdpUtils.tuneSdpForGaming(
-            sampleSdp,
-            targetBitrateMbps = 8,
-            stereoAudio = true,
-            forceStartBitrate8000 = true
-        )
-        assertTrue(tunedWeb.contains("x-google-start-bitrate=8000"))
-        assertTrue(tunedWeb.contains("stereo=1"))
-        assertTrue(tunedWeb.contains("sprop-stereo=1"))
-        assertTrue(tunedWeb.contains("maxaveragebitrate=128000"))
-        assertTrue(tunedWeb.contains("usedtx=0"))
-        assertTrue(tunedWeb.endsWith("\r\n"))
+        assertTrue(tunedAndroid.contains("stereo=1"))
+        assertTrue(tunedAndroid.contains("sprop-stereo=1"))
+        assertTrue(tunedAndroid.contains("maxaveragebitrate=128000"))
+        assertTrue(tunedAndroid.contains("usedtx=0"))
+        assertTrue(tunedAndroid.endsWith("\r\n"))
     }
 
     @Test

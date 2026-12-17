@@ -18,17 +18,19 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.framelink.app.MainActivity
 import com.framelink.app.R
+import com.framelink.app.logging.BaselineMetricsCollector
+import com.framelink.app.logging.BaselineRole
 import com.framelink.app.logging.FrameLinkLog
 import com.framelink.app.model.ConnectionMode
 import com.framelink.app.model.FpsPreset
 import com.framelink.app.model.ResolutionPreset
 import com.framelink.app.model.SenderState
 import com.framelink.app.model.StreamConfig
-import com.framelink.app.model.TargetReceiverType
 import com.framelink.app.model.VideoCodecPreference
 import com.framelink.app.signaling.LanDiscoveryBroadcaster
 import com.framelink.app.signaling.LanHostSignalingClient
@@ -39,7 +41,9 @@ import com.framelink.app.signaling.SignalingClient
 import com.framelink.app.signaling.SignalingListener
 import com.framelink.app.signaling.SignalingMessage
 import com.framelink.app.webrtc.IceServersConfig
+import com.framelink.app.webrtc.NetworkPowerLocks
 import com.framelink.app.webrtc.SenderWebRtcSession
+import com.framelink.app.webrtc.VideoCodecCapability
 import org.webrtc.PeerConnection
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -59,7 +63,6 @@ class ScreenShareService : Service() {
 
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_RESULT_DATA = "extra_result_data"
-        private const val EXTRA_TARGET_RECEIVER = "extra_target_receiver"
         private const val EXTRA_CONN_MODE = "extra_conn_mode"
         private const val EXTRA_ROOM_CODE = "extra_room_code"
         private const val EXTRA_SHORT_EDGE = "extra_short_edge"
@@ -68,6 +71,7 @@ class ScreenShareService : Service() {
         private const val EXTRA_BITRATE_MBPS = "extra_bitrate_mbps"
         private const val EXTRA_CAPTURE_AUDIO = "extra_capture_audio"
         private const val EXTRA_CAPTURE_MIC = "extra_capture_mic"
+        private const val EXTRA_START_ELAPSED_MS = "extra_start_elapsed_ms"
 
         fun start(
             context: Context,
@@ -80,15 +84,15 @@ class ScreenShareService : Service() {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
-                putExtra(EXTRA_TARGET_RECEIVER, config.targetReceiver.name)
-                putExtra(EXTRA_CONN_MODE, config.effectiveConnectionMode.name)
+                putExtra(EXTRA_CONN_MODE, config.connectionMode.name)
                 putExtra(EXTRA_ROOM_CODE, roomCode)
                 putExtra(EXTRA_SHORT_EDGE, config.resolution.shortEdge)
                 putExtra(EXTRA_FPS, config.fps.fps)
-                putExtra(EXTRA_CODEC, config.effectiveCodec.name)
+                putExtra(EXTRA_CODEC, config.codec.name)
                 putExtra(EXTRA_BITRATE_MBPS, config.bitrateMbps)
                 putExtra(EXTRA_CAPTURE_AUDIO, config.captureInternalAudio)
                 putExtra(EXTRA_CAPTURE_MIC, config.captureMicrophone)
+                putExtra(EXTRA_START_ELAPSED_MS, SystemClock.elapsedRealtime())
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -108,11 +112,13 @@ class ScreenShareService : Service() {
     private var signalingClient: SignalingClient? = null
     private var discoveryBroadcaster: LanDiscoveryBroadcaster? = null
     private var senderSession: SenderWebRtcSession? = null
+    private var baselineCollector: BaselineMetricsCollector? = null
     private var activeConfig: StreamConfig = StreamConfig()
     private var activeRoomCode: String = ""
 
     private var powerManager: PowerManager? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private var networkPowerLocks: NetworkPowerLocks? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -136,28 +142,30 @@ class ScreenShareService : Service() {
                     return START_NOT_STICKY
                 }
 
-                val targetName = intent.getStringExtra(EXTRA_TARGET_RECEIVER)
-                val targetReceiver = runCatching { TargetReceiverType.valueOf(targetName ?: "") }
-                    .getOrDefault(TargetReceiverType.ANDROID)
                 val modeName = intent.getStringExtra(EXTRA_CONN_MODE)
-                val rawMode = runCatching { ConnectionMode.valueOf(modeName ?: "") }
+                val mode = runCatching { ConnectionMode.valueOf(modeName ?: "") }
                     .getOrDefault(ConnectionMode.PUBLIC_ROOM)
-                val mode = if (targetReceiver == TargetReceiverType.WEB) ConnectionMode.PUBLIC_ROOM else rawMode
                 val roomCode = intent.getStringExtra(EXTRA_ROOM_CODE)
                     ?.takeIf { RoomTopicBuilder.isValidRoomCode(it) }
                     ?: RoomTopicBuilder.generateRoomCode()
                 val shortEdge = intent.getIntExtra(EXTRA_SHORT_EDGE, ResolutionPreset.P1080.shortEdge)
                 val fps = intent.getIntExtra(EXTRA_FPS, FpsPreset.FPS_60.fps)
                 val codecName = intent.getStringExtra(EXTRA_CODEC)
-                val rawCodec = runCatching { VideoCodecPreference.valueOf(codecName ?: "") }
-                    .getOrDefault(VideoCodecPreference.H264)
-                val codec = if (targetReceiver == TargetReceiverType.WEB) VideoCodecPreference.H264 else rawCodec
+                val requestedCodec = runCatching { VideoCodecPreference.valueOf(codecName ?: "") }
+                    .getOrDefault(VideoCodecPreference.H265)
+                val codec = if (requestedCodec == VideoCodecPreference.H265 &&
+                    !VideoCodecCapability.supportsHardwareH265Encode()
+                ) {
+                    VideoCodecPreference.H264
+                } else {
+                    requestedCodec
+                }
                 val bitrate = intent.getIntExtra(EXTRA_BITRATE_MBPS, codec.defaultBitrateMbps)
                 val captureAudio = intent.getBooleanExtra(EXTRA_CAPTURE_AUDIO, true)
                 val captureMic = intent.getBooleanExtra(EXTRA_CAPTURE_MIC, false)
+                val startElapsedMs = intent.getLongExtra(EXTRA_START_ELAPSED_MS, SystemClock.elapsedRealtime())
 
                 val config = StreamConfig(
-                    targetReceiver = targetReceiver,
                     connectionMode = mode,
                     resolution = if (shortEdge <= 720) ResolutionPreset.P720 else ResolutionPreset.P1080,
                     fps = if (fps <= 30) FpsPreset.FPS_30 else FpsPreset.FPS_60,
@@ -166,7 +174,7 @@ class ScreenShareService : Service() {
                     captureInternalAudio = captureAudio,
                     captureMicrophone = captureMic
                 )
-                startSharing(resultCode, resultData, config, roomCode)
+                startSharing(resultCode, resultData, config, roomCode, startElapsedMs)
             }
             else -> stopSelf()
         }
@@ -177,14 +185,26 @@ class ScreenShareService : Service() {
         resultCode: Int,
         resultData: Intent,
         config: StreamConfig,
-        roomCode: String
+        roomCode: String,
+        startElapsedMs: Long = SystemClock.elapsedRealtime()
     ) {
-        teardownResourcesOnly()
+        teardownResourcesOnly("sender_restarted")
         stopping.set(false)
         activeConfig = config
         activeRoomCode = roomCode
+
+        val targetLabel = if (config.connectionMode == ConnectionMode.PUBLIC_ROOM) "房间 $roomCode" else "局域网"
+        val collector = BaselineMetricsCollector.createForAndroid(
+            context = applicationContext,
+            role = BaselineRole.SENDER,
+            modeLabel = config.connectionMode.name,
+            targetLabel = targetLabel
+        )
+        baselineCollector = collector
+        collector.markT0Start(startElapsedMs)
+        collector.startResourceSampling()
         FrameLinkLog.i(FrameLinkLog.TAG_CONN) {
-            "发送端开始共享: target=${config.targetReceiver.wireValue} mode=${config.effectiveConnectionMode.name} room=${if (config.effectiveConnectionMode == ConnectionMode.PUBLIC_ROOM) roomCode else "-"} res=${config.resolution.label}@${config.fps.fps} codec=${config.effectiveCodec.label} lowLatencyWeb=${config.disableBFramesLowLatency} bitrate=${config.bitrateMbps}M audio=${config.captureInternalAudio} mic=${config.captureMicrophone}"
+            "发送端开始共享: mode=${config.connectionMode.name} room=${if (config.connectionMode == ConnectionMode.PUBLIC_ROOM) roomCode else "-"} res=${config.resolution.label}@${config.fps.fps} codec=${config.codec.label} bitrate=${config.bitrateMbps}M audio=${config.captureInternalAudio} mic=${config.captureMicrophone}"
         }
 
         ScreenShareController.updateState {
@@ -192,12 +212,11 @@ class ScreenShareService : Service() {
                 isStarting = true,
                 roomCode = roomCode,
                 config = config,
-                activeCodecLabel = config.effectiveCodec.label,
+                activeCodecLabel = config.codec.label,
                 errorMessage = null,
                 audioWarning = null,
                 singleAppWarning = null,
                 codecFallbackNotice = null,
-                receiverMismatchNotice = null,
                 thermalWarning = null,
                 statusText = if (config.connectionMode == ConnectionMode.PUBLIC_ROOM) {
                     "正在连接公网信令服务器..."
@@ -310,22 +329,10 @@ class ScreenShareService : Service() {
                         refreshNotification()
                     }
                 },
-                onReceiverMismatch = { warning ->
-                    mainHandler.post {
-                        if (stopping.get()) return@post
-                        ScreenShareController.updateState {
-                            it.copy(
-                                receiverMismatchNotice = warning,
-                                viewerConnected = if (warning != null) false else it.viewerConnected,
-                                statusText = if (warning != null) waitingStatusText() else it.statusText
-                            )
-                        }
-                        refreshNotification()
-                    }
-                },
                 onProjectionStopped = {
                     mainHandler.post { stopSharing(error = null) }
-                }
+                },
+                baselineCollector = collector
             )
         } catch (t: Throwable) {
             stopSharing("屏幕共享引擎启动失败：${t.message ?: "硬件编码初始化异常"}")
@@ -344,6 +351,7 @@ class ScreenShareService : Service() {
 
         client.start(object : SignalingListener {
             override fun onReady() {
+                collector.markMqttReady()
                 mainHandler.post {
                     if (stopping.get()) return@post
                     val boundPort = (client as? LanHostSignalingClient)?.boundPort
@@ -384,19 +392,15 @@ class ScreenShareService : Service() {
             override fun onMessage(message: SignalingMessage) {
                 if (stopping.get()) return
                 if (message.type == SignalingMessage.TYPE_JOIN) {
-                    val viewerType = TargetReceiverType.fromWire(message.clientType) ?: TargetReceiverType.ANDROID
-                    if (viewerType == activeConfig.targetReceiver) {
-                        mainHandler.post {
-                            if (stopping.get()) return@post
-                            ScreenShareController.updateState {
-                                it.copy(
-                                    viewerConnected = true,
-                                    receiverMismatchNotice = null,
-                                    statusText = "观看端已加入房间，正在建立 P2P 直连..."
-                                )
-                            }
-                            refreshNotification()
+                    mainHandler.post {
+                        if (stopping.get()) return@post
+                        ScreenShareController.updateState {
+                            it.copy(
+                                viewerConnected = true,
+                                statusText = "观看端已加入房间，正在建立 P2P 直连..."
+                            )
                         }
+                        refreshNotification()
                     }
                 } else if (message.type == SignalingMessage.TYPE_BYE) {
                     mainHandler.post {
@@ -417,7 +421,7 @@ class ScreenShareService : Service() {
             override fun onPeerDisconnected(reason: String) {
                 mainHandler.post {
                     if (stopping.get()) return@post
-                    senderSession?.closePeerConnectionOnly()
+                    senderSession?.closePeerConnectionOnly("peer_disconnected")
                     ScreenShareController.updateState {
                         it.copy(
                             viewerConnected = false,
@@ -440,6 +444,11 @@ class ScreenShareService : Service() {
 
         // Register Android 10+ PowerManager thermal throttling listener (gentle warning only)
         registerThermalListener()
+
+        // Acquire Wi-Fi low-latency lock + CPU partial WakeLock for jitter-free background sharing
+        val locks = NetworkPowerLocks(applicationContext, "发送端")
+        networkPowerLocks = locks
+        locks.acquire(withCpuWakeLock = true)
 
         ScreenShareController.attachLiveBitrateListener { newBitrateMbps ->
             activeConfig = activeConfig.copy(bitrateMbps = newBitrateMbps)
@@ -484,15 +493,9 @@ class ScreenShareService : Service() {
                 if (stopping.get()) return@post
                 val warning = when {
                     status >= PowerManager.THERMAL_STATUS_SEVERE ->
-                        if (activeConfig.targetReceiver == TargetReceiverType.ANDROID)
-                            "设备发热严重，已触发系统降频：建议切至 6 Mbps / H.265 或降低帧率（不会中断游戏）"
-                        else
-                            "设备发热严重，已触发系统降频：建议切至 6 Mbps 或降低帧率（不会中断游戏）"
+                        "设备发热严重，已触发系统降频：建议切至 6 Mbps / H.265 或降低帧率（不会中断游戏）"
                     status == PowerManager.THERMAL_STATUS_MODERATE ->
-                        if (activeConfig.targetReceiver == TargetReceiverType.ANDROID)
-                            "设备温度偏高：建议调至 6 Mbps 或切 H.265 减少发热（不会中断游戏）"
-                        else
-                            "设备温度偏高：建议调至 6 Mbps 减少发热（不会中断游戏）"
+                        "设备温度偏高：建议调至 6 Mbps 或切 H.265 减少发热（不会中断游戏）"
                     else -> null
                 }
                 ScreenShareController.updateState { it.copy(thermalWarning = warning) }
@@ -509,13 +512,14 @@ class ScreenShareService : Service() {
             if (error == null) "发送端停止共享" else "发送端异常停止共享: $error"
         }
         runCatching { signalingClient?.send(SignalingMessage.bye("sender_stopped")) }
-        teardownResourcesOnly()
+        val stopReason = error?.let { "sender_error:$it" } ?: "sender_stopped"
+        teardownResourcesOnly(stopReason)
         ScreenShareController.resetStopped(error)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
-    private fun teardownResourcesOnly() {
+    private fun teardownResourcesOnly(reason: String = "sender_stopped") {
         ScreenShareController.attachLiveBitrateListener(null)
         ScreenShareController.attachLiveMicrophoneListener(null)
 
@@ -525,9 +529,17 @@ class ScreenShareService : Service() {
         thermalListener = null
         powerManager = null
 
+        val locks = networkPowerLocks
+        networkPowerLocks = null
+        runCatching { locks?.release() }
+
         val session = senderSession
         senderSession = null
         runCatching { session?.dispose() }
+
+        val collector = baselineCollector
+        baselineCollector = null
+        runCatching { collector?.dispose(reason) }
 
         val projection = mediaProjection
         mediaProjection = null

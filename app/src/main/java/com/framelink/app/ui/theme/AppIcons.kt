@@ -82,52 +82,6 @@ object AppIcons {
         }
     }
 
-    val AspectRatio: ImageVector by lazy {
-        icon("AspectRatio") {
-            path(fill = SolidColor(Color.White)) {
-                moveTo(19f, 12f); horizontalLineTo(17f); verticalLineTo(15f); horizontalLineTo(14f); verticalLineTo(17f)
-                horizontalLineTo(19f); verticalLineTo(12f); close()
-                moveTo(7f, 9f); horizontalLineTo(10f); verticalLineTo(7f); horizontalLineTo(5f); verticalLineTo(12f)
-                horizontalLineTo(7f); verticalLineTo(9f); close()
-                moveTo(21f, 3f); horizontalLineTo(3f); curveTo(1.9f, 3f, 1f, 3.9f, 1f, 5f)
-                verticalLineTo(19f); curveTo(1f, 20.1f, 1.9f, 21f, 3f, 21f); horizontalLineTo(21f)
-                curveTo(22.1f, 21f, 23f, 20.1f, 23f, 19f); verticalLineTo(5f); curveTo(23f, 3.9f, 22.1f, 3f, 21f, 3f); close()
-                moveTo(21f, 19f); horizontalLineTo(3f); verticalLineTo(5f); horizontalLineTo(21f); verticalLineTo(19f); close()
-            }
-        }
-    }
-
-    val ScreenRotation: ImageVector by lazy {
-        icon("ScreenRotation") {
-            path(fill = SolidColor(Color.White)) {
-                moveTo(16.48f, 2.52f); curveTo(19.75f, 4.05f, 22.09f, 7.24f, 22.42f, 11f); horizontalLineTo(23.92f)
-                curveTo(23.41f, 4.84f, 18.24f, 0f, 11.95f, 0f); lineTo(11.29f, 0.03f); lineTo(15.1f, 3.84f); close()
-                moveTo(10.23f, 1.75f); curveTo(9.64f, 1.16f, 8.69f, 1.16f, 8.11f, 1.75f); lineTo(1.75f, 8.11f)
-                curveTo(1.16f, 8.7f, 1.16f, 9.65f, 1.75f, 10.23f); lineTo(13.76f, 22.24f)
-                curveTo(14.35f, 22.83f, 15.3f, 22.83f, 15.88f, 22.24f); lineTo(22.24f, 15.88f)
-                curveTo(22.83f, 15.29f, 22.83f, 14.34f, 22.24f, 13.76f); close()
-                moveTo(14.83f, 21.19f); lineTo(2.81f, 9.17f); lineTo(9.17f, 2.81f); lineTo(21.19f, 14.83f); close()
-                moveTo(7.52f, 21.48f); curveTo(4.25f, 19.95f, 1.91f, 16.76f, 1.58f, 13f); horizontalLineTo(0.08f)
-                curveTo(0.59f, 19.16f, 5.76f, 24f, 12.05f, 24f); lineTo(12.71f, 23.97f); lineTo(8.9f, 20.16f); close()
-            }
-        }
-    }
-
-    val ZoomReset: ImageVector by lazy {
-        icon("ZoomReset") {
-            path(fill = SolidColor(Color.White)) {
-                moveTo(15f, 3f); lineTo(17.3f, 5.3f); lineTo(14.41f, 8.17f); lineTo(15.83f, 9.59f)
-                lineTo(18.7f, 6.7f); lineTo(21f, 9f); verticalLineTo(3f); close()
-                moveTo(3f, 9f); lineTo(5.3f, 6.7f); lineTo(8.17f, 9.59f); lineTo(9.59f, 8.17f)
-                lineTo(6.7f, 5.3f); lineTo(9f, 3f); horizontalLineTo(3f); close()
-                moveTo(9f, 21f); lineTo(6.7f, 18.7f); lineTo(9.59f, 15.83f); lineTo(8.17f, 14.41f)
-                lineTo(5.3f, 17.3f); lineTo(3f, 15f); verticalLineTo(21f); close()
-                moveTo(21f, 15f); lineTo(18.7f, 17.3f); lineTo(15.83f, 14.41f); lineTo(14.41f, 15.83f)
-                lineTo(17.3f, 18.7f); lineTo(15f, 21f); horizontalLineTo(21f); close()
-            }
-        }
-    }
-
     val VolumeUp: ImageVector by lazy {
         icon("VolumeUp") {
             path(fill = SolidColor(Color.White)) {

@@ -1,12 +1,9 @@
 package com.framelink.app
 
 import com.framelink.app.model.StreamConfig
-import com.framelink.app.model.TargetReceiverType
 import com.framelink.app.model.VideoCodecPreference
-import com.framelink.app.model.WebShareLinkHelper
 import com.framelink.app.signaling.MqttSignalingClient
 import com.framelink.app.signaling.MqttWireCodec
-import com.framelink.app.signaling.ReceiverCheckResult
 import com.framelink.app.signaling.ReceiverNegotiator
 import com.framelink.app.signaling.RoomTopicBuilder
 import com.framelink.app.signaling.SignalingListener
@@ -58,116 +55,78 @@ class Stage2SignalingAndIceTest {
     }
 
     @Test
-    fun bitrateOptionsCodecDefaultsAndBrokerHostMatchStage3Spec() {
+    fun bitrateOptionsCodecDefaultsAndBrokerHostMatchAndroidOnlySpec() {
         // Guards against accidentally switching back to DNS-poisoned broker-cn.emqx.io
         assertEquals("broker.emqx.io", MqttSignalingClient.DEFAULT_BROKER_HOST)
         assertEquals(8883, MqttSignalingClient.DEFAULT_BROKER_PORT)
 
         assertEquals(listOf(6, 8, 10, 12), StreamConfig.BITRATE_OPTIONS_MBPS)
-        assertEquals(listOf(VideoCodecPreference.H264, VideoCodecPreference.H265), VideoCodecPreference.entries)
-        assertEquals(8, VideoCodecPreference.H264.defaultBitrateMbps)
+        assertEquals(listOf(VideoCodecPreference.H265, VideoCodecPreference.H264), VideoCodecPreference.entries)
         assertEquals(6, VideoCodecPreference.H265.defaultBitrateMbps)
+        assertEquals(8, VideoCodecPreference.H264.defaultBitrateMbps)
 
-        val webConfig = StreamConfig(targetReceiver = TargetReceiverType.WEB, codec = VideoCodecPreference.H265)
-        assertEquals(VideoCodecPreference.H264, webConfig.effectiveCodec)
-        assertTrue(webConfig.disableBFramesLowLatency)
-        assertTrue(webConfig.forceStartBitrate8000Kbps)
-
-        val androidConfig = StreamConfig(targetReceiver = TargetReceiverType.ANDROID, codec = VideoCodecPreference.H265)
-        assertEquals(VideoCodecPreference.H265, androidConfig.effectiveCodec)
-        assertFalse(androidConfig.disableBFramesLowLatency)
-        assertFalse(androidConfig.forceStartBitrate8000Kbps)
-
-        assertEquals(
-            "https://lyen2021.github.io/FrameLink",
-            WebShareLinkHelper.DEFAULT_BASE_URL
-        )
-        assertEquals(
-            "https://lyen2021.github.io/FrameLink/?room=482917",
-            WebShareLinkHelper.buildShareLink(WebShareLinkHelper.DEFAULT_BASE_URL, "482 917")
-        )
-        assertEquals(
-            "https://lyen2021.github.io/FrameLink/?room=482917",
-            WebShareLinkHelper.buildShareLink("lyen2021.github.io/FrameLink/", "482 917")
-        )
-        assertNull(WebShareLinkHelper.buildShareLink("https://lyen2021.github.io", "12345"))
+        // Default config uses H.265 as primary codec (6 Mbps)
+        val defaultConfig = StreamConfig()
+        assertEquals(VideoCodecPreference.H265, defaultConfig.codec)
+        assertEquals(6, defaultConfig.bitrateMbps)
     }
 
     @Test
-    fun receiverNegotiatorEnforcesTargetReceiverMatchAndAndroidH265Negotiation() {
-        // Android sender with H.265 + Android viewer supporting H.265 -> negotiates H.265
-        val androidH265Cfg = StreamConfig(targetReceiver = TargetReceiverType.ANDROID, codec = VideoCodecPreference.H265)
-        val okH265 = ReceiverNegotiator.evaluateJoin(
-            config = androidH265Cfg,
-            viewerClientTypeRaw = SignalingMessage.CLIENT_ANDROID,
+    fun receiverNegotiatorPrefersH265AndFallsBackToH264Automatically() {
+        // Both Android peers support H.265 -> negotiates H.265 with zero fallback notice
+        val h265Cfg = StreamConfig(codec = VideoCodecPreference.H265)
+        val okH265 = ReceiverNegotiator.negotiateCodec(
+            config = h265Cfg,
             viewerSupportsH265 = true,
             senderSupportsH265 = true
         )
-        assertTrue(okH265 is ReceiverCheckResult.Matched)
-        assertEquals(VideoCodecPreference.H265, (okH265 as ReceiverCheckResult.Matched).negotiatedCodec)
+        assertEquals(VideoCodecPreference.H265, okH265.negotiatedCodec)
         assertNull(okH265.fallbackNotice)
 
-        // Android sender with H.265 + Android viewer without H.265 decode -> falls back to H.264
-        val fallback = ReceiverNegotiator.evaluateJoin(
-            config = androidH265Cfg,
-            viewerClientTypeRaw = SignalingMessage.CLIENT_ANDROID,
-            viewerSupportsH265 = false,
-            senderSupportsH265 = true
-        ) as ReceiverCheckResult.Matched
-        assertEquals(VideoCodecPreference.H264, fallback.negotiatedCodec)
-        assertNotNull(fallback.fallbackNotice)
-
-        // Android sender + Web viewer -> explicit mismatch prompt
-        val mismatchWeb = ReceiverNegotiator.evaluateJoin(
-            config = androidH265Cfg,
-            viewerClientTypeRaw = SignalingMessage.CLIENT_WEB,
+        // Viewer without hardware H.265 decode -> falls back cleanly to H.264
+        val viewerFallback = ReceiverNegotiator.negotiateCodec(
+            config = h265Cfg,
             viewerSupportsH265 = false,
             senderSupportsH265 = true
         )
-        assertTrue(mismatchWeb is ReceiverCheckResult.Mismatched)
-        assertTrue((mismatchWeb as ReceiverCheckResult.Mismatched).viewerErrorMessage.contains("网页接收端"))
+        assertEquals(VideoCodecPreference.H264, viewerFallback.negotiatedCodec)
+        assertNotNull(viewerFallback.fallbackNotice)
 
-        // Web sender + Android viewer -> explicit mismatch prompt
-        val webCfg = StreamConfig(targetReceiver = TargetReceiverType.WEB)
-        val mismatchAndroid = ReceiverNegotiator.evaluateJoin(
-            config = webCfg,
-            viewerClientTypeRaw = SignalingMessage.CLIENT_ANDROID,
+        // Sender without hardware H.265 encode -> falls back cleanly to H.264
+        val senderFallback = ReceiverNegotiator.negotiateCodec(
+            config = h265Cfg,
+            viewerSupportsH265 = true,
+            senderSupportsH265 = false
+        )
+        assertEquals(VideoCodecPreference.H264, senderFallback.negotiatedCodec)
+        assertNotNull(senderFallback.fallbackNotice)
+
+        // User explicitly selects H.264 -> stays on H.264 without fallback notice
+        val h264Cfg = StreamConfig(codec = VideoCodecPreference.H264, bitrateMbps = StreamConfig.DEFAULT_H264_BITRATE_MBPS)
+        val okH264 = ReceiverNegotiator.negotiateCodec(
+            config = h264Cfg,
             viewerSupportsH265 = true,
             senderSupportsH265 = true
         )
-        assertTrue(mismatchAndroid is ReceiverCheckResult.Mismatched)
-        assertTrue((mismatchAndroid as ReceiverCheckResult.Mismatched).viewerErrorMessage.contains("安卓接收端"))
-
-        // Web sender + Web viewer -> forced H.264
-        val okWeb = ReceiverNegotiator.evaluateJoin(
-            config = webCfg,
-            viewerClientTypeRaw = SignalingMessage.CLIENT_WEB,
-            viewerSupportsH265 = false,
-            senderSupportsH265 = true
-        ) as ReceiverCheckResult.Matched
-        assertEquals(VideoCodecPreference.H264, okWeb.negotiatedCodec)
+        assertEquals(VideoCodecPreference.H264, okH264.negotiatedCodec)
+        assertNull(okH264.fallbackNotice)
     }
 
     @Test
-    fun sdpUtilsTunesH265ForAndroidAnd8000KbpsForWebH264() {
+    fun sdpUtilsTunesH265AndH264ForAndroidP2p() {
         val sdp = listOf(
             "v=0",
             "m=video 9 UDP/TLS/RTP/SAVPF 98 96",
             "a=rtpmap:98 H265/90000",
             "a=rtpmap:96 H264/90000",
-            "a=fmtp:96 profile-level-id=42e01f"
+            "a=fmtp:96 profile-level-id=640c1f"
         ).joinToString("\r\n") + "\r\n"
 
-        val tunedAndroidH265 = SdpUtils.tuneSdpForGaming(sdp, targetBitrateMbps = 6, stereoAudio = false)
-        assertTrue(tunedAndroidH265.contains("a=fmtp:98 x-google-start-bitrate=5100;x-google-min-bitrate=3000;x-google-max-bitrate=15000"))
+        val tunedH265 = SdpUtils.tuneSdpForGaming(sdp, targetBitrateMbps = 6, stereoAudio = false)
+        assertTrue(tunedH265.contains("a=fmtp:98 x-google-start-bitrate=5100;x-google-min-bitrate=3000;x-google-max-bitrate=15000"))
 
-        val tunedWebH264 = SdpUtils.tuneSdpForGaming(
-            sdp,
-            targetBitrateMbps = 8,
-            stereoAudio = false,
-            forceStartBitrate8000 = true
-        )
-        assertTrue(tunedWebH264.contains("a=fmtp:96 profile-level-id=42e01f;x-google-start-bitrate=8000;x-google-min-bitrate=4000;x-google-max-bitrate=15000"))
+        val tunedH264 = SdpUtils.tuneSdpForGaming(sdp, targetBitrateMbps = 8, stereoAudio = false)
+        assertTrue(tunedH264.contains("a=fmtp:96 profile-level-id=640c1f;x-google-start-bitrate=6800;x-google-min-bitrate=4000;x-google-max-bitrate=15000"))
     }
 
     @Test

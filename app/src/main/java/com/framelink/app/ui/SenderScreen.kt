@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,8 +31,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -39,7 +38,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -69,11 +67,10 @@ import com.framelink.app.model.FpsPreset
 import com.framelink.app.model.ResolutionPreset
 import com.framelink.app.model.SenderState
 import com.framelink.app.model.StreamConfig
-import com.framelink.app.model.TargetReceiverType
 import com.framelink.app.model.VideoCodecPreference
-import com.framelink.app.model.WebShareLinkHelper
 import com.framelink.app.service.ScreenShareController
 import com.framelink.app.service.ScreenShareService
+import com.framelink.app.signaling.MqttWarmConnectionPool
 import com.framelink.app.ui.theme.AccentCyan
 import com.framelink.app.ui.theme.AppIcons
 import com.framelink.app.ui.theme.LiquidGlassBackdrop
@@ -99,9 +96,6 @@ fun SenderScreen(
     val clipboard = LocalClipboardManager.current
     var autoMinimizedForCurrentSession by remember { mutableStateOf(false) }
     var showKeepAliveSheet by remember { mutableStateOf(false) }
-    var webBaseUrl by remember { mutableStateOf(WebShareLinkHelper.loadBaseUrl(context)) }
-    var showWebUrlDialog by remember { mutableStateOf(false) }
-    var webUrlDraft by remember { mutableStateOf(webBaseUrl) }
 
     LaunchedEffect(Unit) {
         ScreenShareController.refreshLocalEnvironment()
@@ -110,6 +104,12 @@ fun SenderScreen(
     LaunchedEffect(state.isSharing) {
         if (!state.isSharing) {
             autoMinimizedForCurrentSession = false
+        }
+    }
+
+    LaunchedEffect(state.config.connectionMode, state.isSharing, state.isStarting) {
+        if (!state.isSharing && !state.isStarting && state.config.connectionMode == ConnectionMode.PUBLIC_ROOM) {
+            MqttWarmConnectionPool.prewarm()
         }
     }
 
@@ -190,65 +190,7 @@ fun SenderScreen(
         KeepAliveGuideSheet(onDismiss = { showKeepAliveSheet = false })
     }
 
-    if (showWebUrlDialog) {
-        AlertDialog(
-            onDismissRequest = { showWebUrlDialog = false },
-            containerColor = Color(0xF2121A2D),
-            shape = RoundedCornerShape(26.dp),
-            title = {
-                Text(
-                    text = "设置网页观看端地址",
-                    color = TextPrimary,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "填入你部署的网页观看端网址（例如 GitHub Pages 地址），保存后点击分享会自动生成带 ?room= 房间号的直达链接。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                    OutlinedTextField(
-                        value = webUrlDraft,
-                        onValueChange = { webUrlDraft = it },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("网页观看端网址") },
-                        placeholder = { Text(WebShareLinkHelper.DEFAULT_BASE_URL) }
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val saved = WebShareLinkHelper.saveBaseUrl(context, webUrlDraft)
-                        if (saved == null) {
-                            Toast.makeText(context, "请输入有效网址（例如 ${WebShareLinkHelper.DEFAULT_BASE_URL}）", Toast.LENGTH_SHORT).show()
-                        } else {
-                            webBaseUrl = saved
-                            showWebUrlDialog = false
-                            val link = WebShareLinkHelper.buildShareLink(saved, state.roomCode)
-                            if (link != null) {
-                                clipboard.setText(AnnotatedString(link))
-                                Toast.makeText(context, "已保存并复制分享链接", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                ) {
-                    Text("保存并复制", color = AccentCyan, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showWebUrlDialog = false }) {
-                    Text("取消", color = TextSecondary)
-                }
-            }
-        )
-    }
-
-    LiquidGlassBackdrop {
+    LiquidGlassBackdrop(animateAllowed = false) {
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
@@ -283,63 +225,16 @@ fun SenderScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // 1. Target Receiver Type Selector (Android H.264/H.265 vs Web forced H.264 low-latency)
-                LiquidGlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 24.dp
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "接收端类型",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = TextPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = if (state.config.targetReceiver == TargetReceiverType.ANDROID) {
-                                    "可自由选 H.264 / H.265"
-                                } else {
-                                    "强制 H.264 · 关 B 帧 · 起始 8000k"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = AccentCyan
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TargetReceiverType.entries.forEach { target ->
-                                LiquidGlassChip(
-                                    label = target.label,
-                                    selected = state.config.targetReceiver == target,
-                                    enabled = !state.isSharing && !state.isStarting,
-                                    accentColor = if (target == TargetReceiverType.WEB) StatusGreen else AccentCyan,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { ScreenShareController.updateTargetReceiver(target) }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 2. Connection Mode Switch (Android supports Public + LAN; Web locks to Public 6-digit room)
-                if (state.config.targetReceiver == TargetReceiverType.ANDROID) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        ConnectionMode.entries.forEach { mode ->
-                            LiquidGlassChip(
-                                label = mode.label,
-                                selected = state.config.connectionMode == mode,
-                                enabled = !state.isSharing && !state.isStarting,
-                                modifier = Modifier.weight(1f),
-                                onClick = { ScreenShareController.updateConnectionMode(mode) }
-                            )
-                        }
+                // Connection Mode Switch (Public 6-digit room vs LAN direct)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ConnectionMode.entries.forEach { mode ->
+                        LiquidGlassChip(
+                            label = mode.label,
+                            selected = state.config.connectionMode == mode,
+                            enabled = !state.isSharing && !state.isStarting,
+                            modifier = Modifier.weight(1f),
+                            onClick = { ScreenShareController.updateConnectionMode(mode) }
+                        )
                     }
                 }
 
@@ -402,101 +297,62 @@ fun SenderScreen(
 
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        if (state.config.effectiveConnectionMode == ConnectionMode.PUBLIC_ROOM) {
+                        if (state.config.connectionMode == ConnectionMode.PUBLIC_ROOM) {
+                            val copyRoomCode: () -> Unit = {
+                                clipboard.setText(AnnotatedString(state.roomCode))
+                                Toast.makeText(context, "已复制房间号 ${state.roomCode}", Toast.LENGTH_SHORT).show()
+                            }
                             Text(
-                                text = if (state.config.targetReceiver == TargetReceiverType.WEB) {
-                                    "公网 6 位房间号（网页端直连专用 · 可一键复制直达链接）"
-                                } else {
-                                    "公网 6 位房间号（安卓同城异网直连 · 观看端输入此号加入）"
-                                },
+                                text = "公网 6 位房间号（安卓跨网直连 · 点击一键复制给对方）",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                             LiquidGlassInset(
-                                modifier = Modifier.fillMaxWidth(),
-                                cornerRadius = 16.dp
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = copyRoomCode),
+                                cornerRadius = 18.dp,
+                                accentBorderColor = AccentCyan
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
                                         text = state.formattedRoomCode,
-                                        fontSize = 26.sp,
-                                        letterSpacing = 3.sp,
+                                        fontSize = 30.sp,
+                                        letterSpacing = 4.sp,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Bold,
                                         color = AccentCyan
                                     )
-                                    IconButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(state.roomCode))
-                                            Toast.makeText(context, "已复制房间号 ${state.roomCode}", Toast.LENGTH_SHORT).show()
-                                        },
-                                        modifier = Modifier.size(32.dp)
+                                    OutlinedButton(
+                                        onClick = copyRoomCode,
+                                        modifier = Modifier.height(38.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.7f)),
+                                        contentPadding = PaddingValues(
+                                            horizontal = 12.dp,
+                                            vertical = 0.dp
+                                        )
                                     ) {
                                         Icon(
                                             imageVector = AppIcons.Copy,
                                             contentDescription = "复制房间号",
-                                            tint = TextPrimary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            if (state.config.targetReceiver == TargetReceiverType.WEB) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val shareLink = WebShareLinkHelper.buildShareLink(webBaseUrl, state.roomCode)
-                                            if (shareLink != null) {
-                                                clipboard.setText(AnnotatedString(shareLink))
-                                                Toast.makeText(context, "已复制网页直达链接", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                webUrlDraft = webBaseUrl
-                                                showWebUrlDialog = true
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(40.dp),
-                                        shape = RoundedCornerShape(14.dp),
-                                        border = BorderStroke(1.dp, StatusGreen.copy(alpha = 0.65f))
-                                    ) {
-                                        Icon(
-                                            imageVector = AppIcons.Share,
-                                            contentDescription = null,
-                                            tint = StatusGreen,
+                                            tint = AccentCyan,
                                             modifier = Modifier.size(15.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Spacer(modifier = Modifier.width(5.dp))
                                         Text(
-                                            text = if (webBaseUrl.isNotBlank()) "一键复制网页分享链接" else "设置并复制网页分享链接",
+                                            text = "一键复制",
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = StatusGreen,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1
+                                            color = AccentCyan,
+                                            fontWeight = FontWeight.SemiBold
                                         )
-                                    }
-                                    if (webBaseUrl.isNotBlank()) {
-                                        TextButton(
-                                            onClick = {
-                                                webUrlDraft = webBaseUrl
-                                                showWebUrlDialog = true
-                                            },
-                                            modifier = Modifier.height(40.dp)
-                                        ) {
-                                            Text("改网址", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-                                        }
                                     }
                                 }
                             }
@@ -558,7 +414,6 @@ fun SenderScreen(
 
                 // Dynamic Warnings (only displayed when triggered)
                 state.errorMessage?.let { LiquidGlassWarningBanner(text = it, color = StatusRed) }
-                state.receiverMismatchNotice?.let { LiquidGlassWarningBanner(text = it, color = StatusAmber) }
                 state.thermalWarning?.let { LiquidGlassWarningBanner(text = it, color = StatusAmber) }
                 state.codecFallbackNotice?.let { LiquidGlassWarningBanner(text = it, color = StatusAmber) }
                 state.singleAppWarning?.let { LiquidGlassWarningBanner(text = it, color = StatusAmber) }
@@ -598,40 +453,8 @@ fun SenderScreen(
                             }
                         }
 
-                        // Hardware Codec Selection: free H.264/H.265 for Android receiver; locked H.264 for Web receiver
-                        if (state.config.targetReceiver == TargetReceiverType.ANDROID) {
-                            Column {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("硬件编码格式", style = MaterialTheme.typography.labelLarge, color = TextPrimary)
-                                    Text(
-                                        text = if (state.localSupportsH265Encode) "支持 H.265，对端不支持时自动回退" else "本机仅支持 H.264 硬件编码",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TextSecondary
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    LiquidGlassChip(
-                                        label = "H.264（默认 8M）",
-                                        selected = state.config.codec == VideoCodecPreference.H264,
-                                        enabled = !state.isSharing && !state.isStarting,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { ScreenShareController.updateCodec(VideoCodecPreference.H264) }
-                                    )
-                                    LiquidGlassChip(
-                                        label = "H.265（默认 6M）",
-                                        selected = state.config.codec == VideoCodecPreference.H265,
-                                        enabled = !state.isSharing && !state.isStarting && state.localSupportsH265Encode,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { ScreenShareController.updateCodec(VideoCodecPreference.H265) }
-                                    )
-                                }
-                            }
-                        } else {
+                        // Hardware Codec Selection: H.265 primary with automatic fallback to H.264
+                        Column {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -639,9 +462,26 @@ fun SenderScreen(
                             ) {
                                 Text("硬件编码格式", style = MaterialTheme.typography.labelLarge, color = TextPrimary)
                                 Text(
-                                    text = "H.264 低延迟（关 B 帧 · 起始 8000k）",
+                                    text = if (state.localSupportsH265Encode) "H.265 主力 · 对端不支持自动回退" else "本机不支持 H.265 · 已自动回退 H.264",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = StatusGreen
+                                    color = TextSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                LiquidGlassChip(
+                                    label = "H.265（默认 6M）",
+                                    selected = state.config.codec == VideoCodecPreference.H265,
+                                    enabled = !state.isSharing && !state.isStarting && state.localSupportsH265Encode,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { ScreenShareController.updateCodec(VideoCodecPreference.H265) }
+                                )
+                                LiquidGlassChip(
+                                    label = "H.264（默认 8M）",
+                                    selected = state.config.codec == VideoCodecPreference.H264,
+                                    enabled = !state.isSharing && !state.isStarting,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { ScreenShareController.updateCodec(VideoCodecPreference.H264) }
                                 )
                             }
                         }
@@ -654,7 +494,11 @@ fun SenderScreen(
                             ) {
                                 Text("游戏画质码率", style = MaterialTheme.typography.labelLarge, color = TextPrimary)
                                 Text(
-                                    text = if (state.isSharing) "可实时调节 · 锁分辨率不降糊" else "起始 8M · 锁分辨率不降糊",
+                                    text = if (state.isSharing) {
+                                        "可实时调节 · 锁分辨率不降糊"
+                                    } else {
+                                        "默认 ${state.config.codec.defaultBitrateMbps}M · 锁分辨率不降糊"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (state.isSharing) AccentCyan else TextSecondary
                                 )

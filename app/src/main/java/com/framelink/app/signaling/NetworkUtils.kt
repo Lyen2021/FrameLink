@@ -71,7 +71,6 @@ object NetworkUtils {
 
         val withoutScheme = when {
             cleaned.startsWith("ws://", ignoreCase = true) -> cleaned.substring(5)
-            cleaned.startsWith("wss://", ignoreCase = true) -> return cleaned
             cleaned.startsWith("http://", ignoreCase = true) -> cleaned.substring(7)
             else -> cleaned
         }.trimEnd('/')

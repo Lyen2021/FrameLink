@@ -2,6 +2,7 @@ package com.framelink.app.signaling
 
 import com.framelink.app.logging.FrameLinkLog
 import com.framelink.app.logging.LogSanitizer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -11,6 +12,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -157,6 +159,182 @@ internal object MqttWireCodec {
     }
 }
 
+internal data class WarmMqttSession(
+    val host: String,
+    val port: Int,
+    val socket: SSLSocket,
+    val input: BufferedInputStream,
+    val output: OutputStream,
+    val createdAtMs: Long
+) {
+    fun isUsable(nowMs: Long, maxIdleMs: Long): Boolean {
+        return (nowMs - createdAtMs) <= maxIdleMs && !socket.isClosed && socket.isConnected
+    }
+
+    fun closeQuietly() {
+        runCatching {
+            output.write(MqttWireCodec.encodeDisconnect())
+            output.flush()
+        }
+        runCatching { socket.close() }
+    }
+}
+
+/**
+ * Single-slot pre-warmed TLS + MQTT CONNACK pool so clicking "Join" or "Start Share"
+ * skips DNS + TCP + TLS + MQTT CONNECT/CONNACK (~1.0-1.3s saved per connection).
+ */
+object MqttWarmConnectionPool {
+    internal const val MAX_WARM_IDLE_MS = 25_000L
+    private const val WAIT_INFLIGHT_TIMEOUT_MS = 4_500L
+
+    private val poolScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+
+    private var readySession: WarmMqttSession? = null
+    private var inFlightKey: String? = null
+    private var inFlightDeferred: CompletableDeferred<WarmMqttSession?>? = null
+    private var expireJob: Job? = null
+
+    fun prewarm(
+        host: String = MqttSignalingClient.DEFAULT_BROKER_HOST,
+        port: Int = MqttSignalingClient.DEFAULT_BROKER_PORT
+    ) {
+        val key = "$host:$port"
+        val now = System.currentTimeMillis()
+        val deferredToRun: CompletableDeferred<WarmMqttSession?>
+        synchronized(lock) {
+            val existing = readySession
+            if (existing != null && existing.host == host && existing.port == port &&
+                existing.isUsable(now, MAX_WARM_IDLE_MS)
+            ) {
+                return
+            }
+            if (existing != null) {
+                readySession = null
+                poolScope.launch { existing.closeQuietly() }
+            }
+            if (inFlightKey == key && inFlightDeferred?.isActive == true) {
+                return
+            }
+            val deferred = CompletableDeferred<WarmMqttSession?>()
+            inFlightKey = key
+            inFlightDeferred = deferred
+            deferredToRun = deferred
+        }
+
+        poolScope.launch {
+            val built = runCatching {
+                val warmId = "fl_w_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                MqttSignalingClient.openConnectedMqttSession(host, port, warmId)
+            }.getOrNull()
+
+            var shouldCloseBuilt = false
+            synchronized(lock) {
+                if (inFlightDeferred === deferredToRun) {
+                    inFlightDeferred = null
+                    inFlightKey = null
+                    if (built != null) {
+                        if (deferredToRun.isCancelled) {
+                            shouldCloseBuilt = true
+                        } else {
+                            readySession?.let { old -> poolScope.launch { old.closeQuietly() } }
+                            readySession = built
+                            scheduleExpirationLocked(built)
+                        }
+                    }
+                } else if (built != null) {
+                    shouldCloseBuilt = true
+                }
+            }
+            if (shouldCloseBuilt) {
+                built?.closeQuietly()
+            }
+            deferredToRun.complete(built)
+        }
+    }
+
+    internal suspend fun takeWarmSession(host: String, port: Int): WarmMqttSession? {
+        val key = "$host:$port"
+        val now = System.currentTimeMillis()
+        val pending: CompletableDeferred<WarmMqttSession?>?
+        synchronized(lock) {
+            val existing = readySession
+            if (existing != null) {
+                readySession = null
+                expireJob?.cancel()
+                expireJob = null
+                if (existing.host == host && existing.port == port &&
+                    existing.isUsable(now, MAX_WARM_IDLE_MS)
+                ) {
+                    return existing
+                } else {
+                    poolScope.launch { existing.closeQuietly() }
+                }
+            }
+            pending = if (inFlightKey == key) inFlightDeferred else null
+        }
+
+        if (pending != null) {
+            withTimeoutOrNull(WAIT_INFLIGHT_TIMEOUT_MS) { pending.await() }
+            val afterNow = System.currentTimeMillis()
+            synchronized(lock) {
+                val existing = readySession
+                if (existing != null && existing.host == host && existing.port == port) {
+                    readySession = null
+                    expireJob?.cancel()
+                    expireJob = null
+                    if (existing.isUsable(afterNow, MAX_WARM_IDLE_MS)) {
+                        return existing
+                    } else {
+                        poolScope.launch { existing.closeQuietly() }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun releaseIdle() {
+        val toClose: WarmMqttSession?
+        synchronized(lock) {
+            expireJob?.cancel()
+            expireJob = null
+            inFlightDeferred?.cancel()
+            inFlightDeferred = null
+            inFlightKey = null
+            toClose = readySession
+            readySession = null
+        }
+        if (toClose != null) {
+            poolScope.launch { toClose.closeQuietly() }
+        }
+    }
+
+    internal fun runBackgroundClose(block: () -> Unit) {
+        poolScope.launch { runCatching(block) }
+    }
+
+    internal fun hasReadyWarmSessionForTest(): Boolean = synchronized(lock) {
+        readySession != null
+    }
+
+    private fun scheduleExpirationLocked(session: WarmMqttSession) {
+        expireJob?.cancel()
+        expireJob = poolScope.launch {
+            delay(MAX_WARM_IDLE_MS + 1_000L)
+            var expired: WarmMqttSession? = null
+            synchronized(lock) {
+                if (readySession === session) {
+                    readySession = null
+                    expired = session
+                }
+            }
+            expired?.closeQuietly()
+        }
+    }
+}
+
 /**
  * Public MQTT-over-TLS signaling client targeting ssl://broker.emqx.io:8883
  * using salted SHA-256 room topics (framelink/v1/<sha256(salt+roomCode)>).
@@ -174,6 +352,114 @@ class MqttSignalingClient(
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val KEEP_ALIVE_SEC = 30
         private const val MAX_PACKET_BYTES = 256 * 1024
+
+        private data class RawMqttPacket(
+            val packetType: Int,
+            val flags: Int,
+            val body: ByteArray
+        )
+
+        internal fun openConnectedMqttSession(
+            brokerHost: String,
+            brokerPort: Int,
+            clientId: String
+        ): WarmMqttSession {
+            val sslSocket = openTlsSocket(brokerHost, brokerPort)
+            try {
+                val input = BufferedInputStream(sslSocket.inputStream)
+                val out = sslSocket.outputStream
+                out.write(MqttWireCodec.encodeConnect(clientId, KEEP_ALIVE_SEC))
+                out.flush()
+
+                val connHeader = readPacketStatic(input)
+                    ?: throw IOException("信令服务器断开连接（未返回 CONNACK）")
+                if (connHeader.packetType != MqttWireCodec.TYPE_CONNACK ||
+                    connHeader.body.size < 2 ||
+                    connHeader.body[1].toInt() != 0
+                ) {
+                    val code = connHeader.body.getOrNull(1)?.toInt() ?: -1
+                    throw IOException("公网信令服务器拒绝连接（错误码 $code）")
+                }
+                return WarmMqttSession(
+                    host = brokerHost,
+                    port = brokerPort,
+                    socket = sslSocket,
+                    input = input,
+                    output = out,
+                    createdAtMs = System.currentTimeMillis()
+                )
+            } catch (t: Throwable) {
+                runCatching { sslSocket.close() }
+                if (t is IOException) throw t
+                throw IOException(t.message ?: "MQTT 握手失败", t)
+            }
+        }
+
+        private fun openTlsSocket(brokerHost: String, brokerPort: Int): SSLSocket {
+            val resolved = runCatching { InetAddress.getAllByName(brokerHost).toList() }
+                .getOrDefault(emptyList())
+            val orderedAddresses = resolved.sortedBy { if (it is Inet4Address) 0 else 1 }
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+
+            if (orderedAddresses.isEmpty()) {
+                return connectSingleTlsSocket(factory, brokerHost, InetSocketAddress(brokerHost, brokerPort))
+            }
+
+            var lastError: IOException? = null
+            for (addr in orderedAddresses) {
+                try {
+                    return connectSingleTlsSocket(factory, brokerHost, InetSocketAddress(addr, brokerPort))
+                } catch (e: IOException) {
+                    lastError = e
+                    FrameLinkLog.w(FrameLinkLog.TAG_SIG) {
+                        "MQTT 尝试地址 ${LogSanitizer.maskIp(addr.hostAddress.orEmpty())}:$brokerPort 失败: ${e.message}"
+                    }
+                }
+            }
+            throw lastError ?: IOException("无法解析或连接 $brokerHost:$brokerPort")
+        }
+
+        private fun connectSingleTlsSocket(
+            factory: SSLSocketFactory,
+            brokerHost: String,
+            endpoint: InetSocketAddress
+        ): SSLSocket {
+            val ssl = factory.createSocket() as SSLSocket
+            try {
+                ssl.tcpNoDelay = true
+                ssl.soTimeout = CONNECT_TIMEOUT_MS
+                val params = ssl.sslParameters
+                params.serverNames = listOf(SNIHostName(brokerHost))
+                ssl.sslParameters = params
+                ssl.connect(endpoint, CONNECT_TIMEOUT_MS)
+                ssl.startHandshake()
+                ssl.soTimeout = (KEEP_ALIVE_SEC * 2 + 10) * 1000
+                return ssl
+            } catch (t: Throwable) {
+                runCatching { ssl.close() }
+                if (t is IOException) throw t
+                throw IOException(t.message ?: "TLS 握手失败", t)
+            }
+        }
+
+        private fun readPacketStatic(input: InputStream): RawMqttPacket? {
+            val first = input.read()
+            if (first == -1) return null
+            val packetType = (first ushr 4) and 0x0F
+            val flags = first and 0x0F
+            val remaining = MqttWireCodec.readRemainingLength(input)
+            if (remaining < 0 || remaining > MAX_PACKET_BYTES) {
+                throw IOException("MQTT packet exceeds limit: $remaining")
+            }
+            val body = ByteArray(remaining)
+            var offset = 0
+            while (offset < remaining) {
+                val n = input.read(body, offset, remaining - offset)
+                if (n == -1) throw EOFException("Unexpected EOF in MQTT packet body")
+                offset += n
+            }
+            return RawMqttPacket(packetType, flags, body)
+        }
     }
 
     val topic: String = RoomTopicBuilder.saltedTopicForRoom(roomCode)
@@ -195,6 +481,8 @@ class MqttSignalingClient(
     private var outputStream: OutputStream? = null
     @Volatile
     private var subscribedReady = false
+    @Volatile
+    private var pendingByePacket: ByteArray? = null
 
     override fun start(listener: SignalingListener) {
         closed.set(false)
@@ -203,36 +491,39 @@ class MqttSignalingClient(
 
         readerJob = s.launch {
             var notifiedReadyOnce = false
+            var retriedAfterStaleWarm = false
             while (isActive && !closed.get()) {
+                var borrowedWarm = false
                 try {
-                    FrameLinkLog.i(FrameLinkLog.TAG_SIG) {
-                        "MQTT 连接中: $brokerHost:$brokerPort room=$roomCode topic=${topic.take(26)}..."
+                    val warm = if (!notifiedReadyOnce && !retriedAfterStaleWarm) {
+                        MqttWarmConnectionPool.takeWarmSession(brokerHost, brokerPort)
+                    } else {
+                        null
                     }
-                    val sslSocket = openTlsConnection()
-                    socket = sslSocket
-                    val input = BufferedInputStream(sslSocket.inputStream)
-                    val out = sslSocket.outputStream
-                    outputStream = out
-
-                    // 1. MQTT CONNECT
-                    val clientId = "fl_${localSessionId}_${System.currentTimeMillis() % 10000}"
-                    writeRaw(MqttWireCodec.encodeConnect(clientId, KEEP_ALIVE_SEC))
-
-                    // Wait for CONNACK
-                    val connHeader = readPacket(input)
-                        ?: throw IOException("信令服务器断开连接（未返回 CONNACK）")
-                    if (connHeader.packetType != MqttWireCodec.TYPE_CONNACK ||
-                        connHeader.body.size < 2 ||
-                        connHeader.body[1].toInt() != 0
-                    ) {
-                        val code = connHeader.body.getOrNull(1)?.toInt() ?: -1
-                        throw IOException("公网信令服务器拒绝连接（错误码 $code）")
+                    val session: WarmMqttSession = if (warm != null) {
+                        borrowedWarm = true
+                        FrameLinkLog.i(FrameLinkLog.TAG_SIG) {
+                            "MQTT 命中预热连接: $brokerHost:$brokerPort room=$roomCode topic=${topic.take(26)}..."
+                        }
+                        warm
+                    } else {
+                        FrameLinkLog.i(FrameLinkLog.TAG_SIG) {
+                            "MQTT 连接中: $brokerHost:$brokerPort room=$roomCode topic=${topic.take(26)}..."
+                        }
+                        val clientId = "fl_${localSessionId}_${System.currentTimeMillis() % 10000}"
+                        openConnectedMqttSession(brokerHost, brokerPort, clientId)
                     }
 
-                    // 2. MQTT SUBSCRIBE to salted room topic
+                    socket = session.socket
+                    val input = session.input
+                    outputStream = session.output
+
+                    // 2. MQTT SUBSCRIBE to salted room topic (QoS 0 for lowest signaling latency)
                     val subId = nextPacketId()
-                    FrameLinkLog.d(FrameLinkLog.TAG_SIG) { "MQTT CONNACK OK, 订阅房间频道 subId=$subId" }
-                    writeRaw(MqttWireCodec.encodeSubscribe(subId, topic, qos = 1))
+                    FrameLinkLog.d(FrameLinkLog.TAG_SIG) {
+                        "MQTT CONNACK OK${if (borrowedWarm) "(warm)" else ""}, 订阅房间频道 subId=$subId qos=0"
+                    }
+                    writeRaw(MqttWireCodec.encodeSubscribe(subId, topic, qos = 0))
 
                     // Start ordered async writer & keepalive pings
                     val queue = Channel<ByteArray>(Channel.UNLIMITED)
@@ -284,6 +575,11 @@ class MqttSignalingClient(
                     }
 
                     if (closed.get()) break
+                    if (borrowedWarm && !subscribedReady && !retriedAfterStaleWarm) {
+                        retriedAfterStaleWarm = true
+                        FrameLinkLog.w(FrameLinkLog.TAG_SIG) { "预热 MQTT 连接已失效，自动回退新建连接" }
+                        continue
+                    }
                     FrameLinkLog.w(FrameLinkLog.TAG_SIG) {
                         "MQTT 通道断开 (autoReconnect=$autoReconnect)"
                     }
@@ -293,6 +589,13 @@ class MqttSignalingClient(
                     }
                 } catch (e: Exception) {
                     if (closed.get()) break
+                    if (borrowedWarm && !subscribedReady && !retriedAfterStaleWarm) {
+                        retriedAfterStaleWarm = true
+                        FrameLinkLog.w(FrameLinkLog.TAG_SIG) {
+                            "预热 MQTT 连接异常 (${e.message ?: "eof"})，自动回退新建连接"
+                        }
+                        continue
+                    }
                     FrameLinkLog.w(FrameLinkLog.TAG_SIG) {
                         "MQTT 异常: ${e.javaClass.simpleName}: ${e.message ?: "unknown"} (autoReconnect=$autoReconnect)"
                     }
@@ -320,53 +623,6 @@ class MqttSignalingClient(
         }
     }
 
-    private fun openTlsConnection(): SSLSocket {
-        val resolved = runCatching { InetAddress.getAllByName(brokerHost).toList() }
-            .getOrDefault(emptyList())
-        // Prefer IPv4 first (EMQX public broker serves IPv4 A records; guards against poisoned AAAA records)
-        val orderedAddresses = resolved.sortedBy { if (it is Inet4Address) 0 else 1 }
-        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-
-        if (orderedAddresses.isEmpty()) {
-            return connectSingleTls(factory, InetSocketAddress(brokerHost, brokerPort))
-        }
-
-        var lastError: IOException? = null
-        for (addr in orderedAddresses) {
-            try {
-                return connectSingleTls(factory, InetSocketAddress(addr, brokerPort))
-            } catch (e: IOException) {
-                lastError = e
-                FrameLinkLog.w(FrameLinkLog.TAG_SIG) {
-                    "MQTT 尝试地址 ${LogSanitizer.maskIp(addr.hostAddress.orEmpty())}:$brokerPort 失败: ${e.message}"
-                }
-            }
-        }
-        throw lastError ?: IOException("无法解析或连接 $brokerHost:$brokerPort")
-    }
-
-    private fun connectSingleTls(
-        factory: SSLSocketFactory,
-        endpoint: InetSocketAddress
-    ): SSLSocket {
-        val ssl = factory.createSocket() as SSLSocket
-        try {
-            ssl.tcpNoDelay = true
-            ssl.soTimeout = CONNECT_TIMEOUT_MS
-            val params = ssl.sslParameters
-            params.serverNames = listOf(SNIHostName(brokerHost))
-            ssl.sslParameters = params
-            ssl.connect(endpoint, CONNECT_TIMEOUT_MS)
-            ssl.startHandshake()
-            ssl.soTimeout = (KEEP_ALIVE_SEC * 2 + 10) * 1000
-            return ssl
-        } catch (t: Throwable) {
-            runCatching { ssl.close() }
-            if (t is IOException) throw t
-            throw IOException(t.message ?: "TLS 握手失败", t)
-        }
-    }
-
     private fun startPingLoop(parentScope: CoroutineScope) {
         pingJob?.cancel()
         pingJob = parentScope.launch {
@@ -388,9 +644,12 @@ class MqttSignalingClient(
         val packet = MqttWireCodec.encodePublish(
             topic = topic,
             payload = payload,
-            qos = 1,
-            packetId = nextPacketId()
+            qos = 0,
+            packetId = 0
         )
+        if (message.type == SignalingMessage.TYPE_BYE) {
+            pendingByePacket = packet
+        }
         return queue.trySend(packet).isSuccess
     }
 
@@ -399,37 +658,14 @@ class MqttSignalingClient(
             val out = outputStream ?: throw IOException("MQTT output stream not ready")
             out.write(bytes)
             out.flush()
+            if (pendingByePacket === bytes) {
+                pendingByePacket = null
+            }
         }
     }
-
-    private data class RawMqttPacket(
-        val packetType: Int,
-        val flags: Int,
-        val body: ByteArray
-    )
 
     private fun readPacket(input: InputStream): RawMqttPacket? {
-        val first = input.read()
-        if (first == -1) return null
-        val packetType = (first ushr 4) and 0x0F
-        val flags = first and 0x0F
-        val remaining = MqttWireCodec.readRemainingLength(input)
-        if (remaining < 0 || remaining > MAX_PACKET_BYTES) {
-            throw IOException("MQTT packet exceeds limit: $remaining")
-        }
-        val body = readExact(input, remaining)
-        return RawMqttPacket(packetType, flags, body)
-    }
-
-    private fun readExact(input: InputStream, count: Int): ByteArray {
-        val out = ByteArray(count)
-        var offset = 0
-        while (offset < count) {
-            val n = input.read(out, offset, count - offset)
-            if (n == -1) throw EOFException("Unexpected EOF in MQTT packet body")
-            offset += n
-        }
-        return out
+        return readPacketStatic(input)
     }
 
     private fun nextPacketId(): Int {
@@ -437,13 +673,38 @@ class MqttSignalingClient(
         return if (id == 0) packetIdSeq.getAndIncrement() and 0xFFFF else id
     }
 
-    private fun closeSocketOnly() {
+    private fun closeSocketOnly(asyncGraceful: Boolean = false) {
+        val byeFrame: ByteArray?
+        val detachedOut: OutputStream?
+        val detachedSocket: SSLSocket?
         synchronized(writeLock) {
-            runCatching { outputStream?.write(MqttWireCodec.encodeDisconnect()); outputStream?.flush() }
+            byeFrame = pendingByePacket
+            pendingByePacket = null
+            detachedOut = outputStream
             outputStream = null
+            detachedSocket = socket
+            socket = null
         }
-        runCatching { socket?.close() }
-        socket = null
+        val flushAndClose: () -> Unit = {
+            if (detachedOut != null) {
+                if (byeFrame != null) {
+                    runCatching {
+                        detachedOut.write(byeFrame)
+                        detachedOut.flush()
+                    }
+                }
+                runCatching {
+                    detachedOut.write(MqttWireCodec.encodeDisconnect())
+                    detachedOut.flush()
+                }
+            }
+            runCatching { detachedSocket?.close() }
+        }
+        if (asyncGraceful) {
+            MqttWarmConnectionPool.runBackgroundClose(flushAndClose)
+        } else {
+            flushAndClose()
+        }
     }
 
     override fun close() {
@@ -456,7 +717,8 @@ class MqttSignalingClient(
         outboundQueue = null
         writerJob?.cancel()
         writerJob = null
-        closeSocketOnly()
+        // Flush any unsent BYE + DISCONNECT off the caller thread so main thread never blocks
+        closeSocketOnly(asyncGraceful = true)
         readerJob?.cancel()
         readerJob = null
         scope?.cancel()
@@ -469,8 +731,8 @@ class MqttSignalingClient(
             SignalingMessage.TYPE_OFFER -> "offer sdpLen=${msg.sdp?.length ?: 0}${if (msg.iceRestart == true) " iceRestart=true" else ""}"
             SignalingMessage.TYPE_ANSWER -> "answer sdpLen=${msg.sdp?.length ?: 0}"
             SignalingMessage.TYPE_ICE_RESTART -> "ice_restart reason=${msg.reason ?: "-"}"
-            SignalingMessage.TYPE_JOIN -> "join client=${msg.clientType ?: "android"} dev=${msg.deviceName ?: "-"} h265=${msg.supportsH265}"
-            SignalingMessage.TYPE_ROOM_ACK -> "room_ack target=${msg.targetReceiver ?: "-"} codec=${msg.codec ?: "-"} dev=${msg.deviceName ?: "-"}"
+            SignalingMessage.TYPE_JOIN -> "join dev=${msg.deviceName ?: "-"} h265=${msg.supportsH265}"
+            SignalingMessage.TYPE_ROOM_ACK -> "room_ack codec=${msg.codec ?: "-"} dev=${msg.deviceName ?: "-"}"
             SignalingMessage.TYPE_BYE -> "bye reason=${msg.reason ?: "-"}"
             SignalingMessage.TYPE_ERROR -> "error code=${msg.errorCode ?: "-"} reason=${msg.reason ?: "-"}"
             else -> msg.type

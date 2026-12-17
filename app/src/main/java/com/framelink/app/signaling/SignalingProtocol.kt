@@ -14,8 +14,6 @@ data class SignalingMessage(
     val reason: String? = null,
     val errorCode: String? = null,
     val deviceName: String? = null,
-    val clientType: String? = null,
-    val targetReceiver: String? = null,
     val codec: String? = null,
     val supportsH265: Boolean? = null,
     val iceRestart: Boolean? = null
@@ -33,31 +31,23 @@ data class SignalingMessage(
         const val ROLE_SENDER = "sender"
         const val ROLE_VIEWER = "viewer"
 
-        const val CLIENT_ANDROID = "android"
-        const val CLIENT_WEB = "web"
-
-        const val ERROR_RECEIVER_MISMATCH = "receiver_mismatch"
-
         private val gson = Gson()
 
         fun join(
             deviceName: String,
             room: String? = null,
-            supportsH265: Boolean = false,
-            clientType: String = CLIENT_ANDROID
+            supportsH265: Boolean = false
         ): SignalingMessage = SignalingMessage(
             type = TYPE_JOIN,
             role = ROLE_VIEWER,
             deviceName = deviceName,
             room = room,
-            clientType = clientType,
             supportsH265 = supportsH265
         )
 
         fun roomAck(
             deviceName: String,
             room: String? = null,
-            targetReceiver: String? = null,
             codec: String? = null
         ): SignalingMessage =
             SignalingMessage(
@@ -65,22 +55,19 @@ data class SignalingMessage(
                 role = ROLE_SENDER,
                 deviceName = deviceName,
                 room = room,
-                targetReceiver = targetReceiver,
                 codec = codec
             )
 
         fun offer(
             sdp: String,
             iceRestart: Boolean = false,
-            codec: String? = null,
-            targetReceiver: String? = null
+            codec: String? = null
         ): SignalingMessage =
             SignalingMessage(
                 type = TYPE_OFFER,
                 role = ROLE_SENDER,
                 sdp = sdp,
                 codec = codec,
-                targetReceiver = targetReceiver,
                 iceRestart = if (iceRestart) true else null
             )
 
@@ -109,7 +96,6 @@ data class SignalingMessage(
         fun error(
             reason: String,
             errorCode: String? = null,
-            targetReceiver: String? = null,
             codec: String? = null
         ): SignalingMessage =
             SignalingMessage(
@@ -117,7 +103,6 @@ data class SignalingMessage(
                 role = ROLE_SENDER,
                 reason = reason,
                 errorCode = errorCode,
-                targetReceiver = targetReceiver,
                 codec = codec
             )
 

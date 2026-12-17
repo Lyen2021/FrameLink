@@ -49,6 +49,7 @@ object FrameLinkLog {
     const val TAG_ICE = "ICE"
     const val TAG_CONN = "CONN"
     const val TAG_STATS = "STATS"
+    const val TAG_BASELINE = "BASELINE"
     const val TAG_THERMAL = "THERMAL"
     const val TAG_AUDIO = "AUDIO"
     const val TAG_CRASH = "CRASH"

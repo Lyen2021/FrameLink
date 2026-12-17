@@ -120,6 +120,7 @@ import com.framelink.app.ui.theme.SurfaceElevated
 import com.framelink.app.ui.theme.TextPrimary
 import com.framelink.app.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -142,9 +143,16 @@ fun ViewerScreen(
         }
     }
 
+    LaunchedEffect(state.connectionMode, inFullscreen) {
+        if (!inFullscreen && state.connectionMode == ConnectionMode.PUBLIC_ROOM) {
+            viewModel.prewarmPublicSignaling()
+        }
+    }
+
     if (inFullscreen) {
         ViewerFullscreenStage(
             state = state,
+            statsFlow = viewModel.statsFlow,
             eglContext = viewModel.eglContext,
             onAttachSink = { viewModel.attachVideoSink(it) },
             onDetachSink = { viewModel.detachVideoSink(it) },
@@ -186,7 +194,7 @@ private fun ViewerConnectScreen(
     var roomInput by remember { mutableStateOf(state.roomCode) }
     var addressInput by remember { mutableStateOf(state.targetAddress.ifBlank { defaultSubnet }) }
 
-    LiquidGlassBackdrop {
+    LiquidGlassBackdrop(animateAllowed = false) {
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
@@ -318,9 +326,9 @@ private fun ViewerConnectScreen(
 
                     Text(
                         text = if (state.localSupportsH265Decode) {
-                            "本机支持硬件 H.265 / H.264 解码，自动随发送端（安卓接收端）协商，断线 10 秒内自动恢复。"
+                            "本机支持硬件 H.265 / H.264 解码，优先协商 H.265，断线 10 秒内自动恢复。"
                         } else {
-                            "本机暂不支持硬件 H.265 解码，连接时将自动协商 H.264，断线 10 秒内自动恢复。"
+                            "本机暂不支持硬件 H.265 解码，连接时将自动回退 H.264，断线 10 秒内自动恢复。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
@@ -449,6 +457,7 @@ private fun ViewerConnectScreen(
 @Composable
 private fun ViewerFullscreenStage(
     state: ViewerState,
+    statsFlow: StateFlow<ViewerStats>,
     eglContext: EglBase.Context?,
     onAttachSink: (SurfaceViewRenderer) -> Unit,
     onDetachSink: (SurfaceViewRenderer) -> Unit,
@@ -669,46 +678,16 @@ private fun ViewerFullscreenStage(
                 }
         )
 
-        // Translucent HUD Capsule over live video (strictly ZERO live blur!)
+        // Translucent HUD Capsule over live video (strictly ZERO live blur, isolated 1Hz recomposition!)
         if (state.hasFirstFrame && state.showFloatingHud && !sidebarOpen) {
-            val lossHigh = state.stats.packetLossPercent > 4.0
-            val dotColor = when {
-                state.isReconnecting || lossHigh -> StatusAmber
-                state.stats.fps > 1.0 -> StatusGreen
-                else -> AccentCyan
-            }
-            Box(
+            ViewerFloatingHudCapsule(
+                statsFlow = statsFlow,
+                isReconnecting = state.isReconnecting,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .safeDrawingPadding()
                     .padding(start = 12.dp, top = 10.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xA3090D16))
-                    .border(
-                        width = 1.dp,
-                        brush = Brush.linearGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.08f))
-                        ),
-                        shape = CircleShape
-                    )
-                    .padding(horizontal = 11.dp, vertical = 5.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                    Text(
-                        text = if (state.isReconnecting) "网络波动 · 10秒内自动重连" else state.stats.shortSummary,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextPrimary.copy(alpha = 0.94f)
-                    )
-                }
-            }
+            )
         }
 
         // Non-blocking translucent capsule banner during 10-second ICE auto-recovery (no blur!)
@@ -785,6 +764,7 @@ private fun ViewerFullscreenStage(
         ) {
             ViewerSidebarDrawer(
                 state = state,
+                statsFlow = statsFlow,
                 zoom = zoom,
                 onInteract = { touchSidebar() },
                 onClose = { sidebarOpen = false },
@@ -828,8 +808,53 @@ private fun ViewerFullscreenStage(
 }
 
 @Composable
+private fun ViewerFloatingHudCapsule(
+    statsFlow: StateFlow<ViewerStats>,
+    isReconnecting: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val stats by statsFlow.collectAsState()
+    val lossHigh = stats.packetLossPercent > 4.0
+    val dotColor = when {
+        isReconnecting || lossHigh -> StatusAmber
+        stats.fps > 1.0 -> StatusGreen
+        else -> AccentCyan
+    }
+    Box(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color(0xA3090D16))
+            .border(
+                width = 1.dp,
+                brush = Brush.linearGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.08f))
+                ),
+                shape = CircleShape
+            )
+            .padding(horizontal = 11.dp, vertical = 5.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Spacer(modifier = Modifier.width(7.dp))
+            Text(
+                text = if (isReconnecting) "网络波动 · 10秒内自动重连" else stats.shortSummary,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = TextPrimary.copy(alpha = 0.94f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun ViewerSidebarDrawer(
     state: ViewerState,
+    statsFlow: StateFlow<ViewerStats>,
     zoom: Float,
     onInteract: () -> Unit,
     onClose: () -> Unit,
@@ -928,8 +953,8 @@ private fun ViewerSidebarDrawer(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // 1. Live Diagnostic Telemetry Card (moved cleanly into sidebar!)
-                SidebarStatsCard(stats = state.stats)
+                // 1. Live Diagnostic Telemetry Card (isolated 1Hz collection only while drawer is open)
+                SidebarStatsCard(statsFlow = statsFlow)
 
                 // 2. Dual Audio Mixer Sliders (0-150%)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1107,7 +1132,8 @@ private fun ViewerSidebarDrawer(
 }
 
 @Composable
-private fun SidebarStatsCard(stats: ViewerStats) {
+private fun SidebarStatsCard(statsFlow: StateFlow<ViewerStats>) {
+    val stats by statsFlow.collectAsState()
     val lossHigh = stats.packetLossPercent > 4.0
     Surface(
         modifier = Modifier.fillMaxWidth(),
